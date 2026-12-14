@@ -20,13 +20,13 @@ cp .env.example .env && chmod 600 .env     # then edit .env (see "Providers")
 2. Edit `config/rules.toml`. Keep `dry_run = true` on the first run.
 3. Start it (the container user needs write access to `./config`; set `PUID`/`PGID` in `.env` if yours aren't 1000):
 ```
-docker compose up -d --build
+docker compose up -d
 docker compose logs -f mailbot             # shows "next run ..." per rule
 docker compose run --rm mailbot /mailbot --config /config/rules.toml --once --dry-run   # try it now
 ```
 4. Open http://localhost:8946/ for the web UI.
 
-The included [`compose.yaml`](compose.yaml) is the template (build from this repo, `.env` file, `./config` volume, healthcheck, `restart: unless-stopped`, UI port bound to localhost). To build straight from Git instead of a clone, use `build: https://github.com/IamanGuava/mailbot.git` in the compose file. `Dockerfile.prebuilt` wraps an already-built static binary (`bin/mailbot`) if you'd rather not compile in Docker.
+The included [`compose.yaml`](compose.yaml) is the template. It pulls the prebuilt image `ghcr.io/iamanguava/mailbot:latest` (built by GitHub Actions on every push to `main`) and runs a small Watchtower container that checks for a new `:latest` every 6 hours and restarts mailbot on it, so updates arrive on their own. It also sets a `.env` file, a `./config` volume, a healthcheck, `restart: unless-stopped`, and binds the UI port to localhost. Prefer to build it yourself? Replace the `image:` line with `build: https://github.com/IamanGuava/mailbot.git` and drop the Watchtower service. `Dockerfile.prebuilt` wraps an already-built static binary (`bin/mailbot`).
 
 ## Providers
 Select with `PROVIDER` in `.env`.

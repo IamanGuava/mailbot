@@ -1,8 +1,8 @@
 # Copy-paste template. Put FASTMAIL_API_TOKEN (or the IMAP_* vars) in .env next to this file.
 services:
   mailbot:
-    build: .                          # or: build: https://github.com/IamanGuava/mailbot.git
-    image: mailbot:latest
+    image: ghcr.io/iamanguava/mailbot:latest   # built by GitHub Actions on every push to main
+    pull_policy: always               # `docker compose up -d` always fetches the newest :latest
     container_name: mailbot
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"   # must be able to write ./config
@@ -23,8 +23,20 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
     logging:
       driver: json-file
       options:
         max-size: "1m"
         max-file: "2"
+
+  # Auto-update: checks ghcr.io for a new :latest every 6 h and restarts mailbot on it.
+  # Only touches containers with the watchtower label above. Remove if you already run Watchtower.
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: mailbot-watchtower
+    restart: unless-stopped
+    command: --label-enable --cleanup --interval 21600
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
