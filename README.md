@@ -127,7 +127,7 @@ Each step does one thing, optionally only `when` its conditions hold:
 | `action = { type = "flag" }` or `actions = [ ... ]` | changes this email; several actions are merged into one change |
 | `stop = true` | ends the steps for this email (can sit next to `action(s)`) |
 
-Built-in variables: `text` (subject + body), `subject`, `body` (plain text; HTML is converted), `from` (address), `from_name`, `to` (To and Cc addresses), `received` (time received, RFC 3339).
+Built-in variables: `text` (subject + body), `subject`, `body` (plain text; HTML is converted), `from` (address), `from_name`, `to` (To and Cc addresses), `received` (time received, RFC 3339). Any header can be read as `header:Name` (for example `extract = { from = "header:X-Forwarded-To", ... }`); only the headers your steps name are fetched, one value per occurrence.
 
 A variable can hold several values (an email with two orders). `{var}` in a template joins them with `/`, except in `add_mailbox`, `remove_mailbox` and `forward`, which act once per value: `mailbox = "Shop/{who}"` with `who` = Ann and Sam adds both `Shop/Ann` and `Shop/Sam`.
 
@@ -137,7 +137,7 @@ Actions (rules and steps): `mark_read`, `mark_unread`, `flag`, `unflag`, `move`,
 
 Mailbox paths: `mailbox = "Shop/Ann"` walks folders by name (the first part may also be a role or an id). In steps, `create = true` on `move` / `add_mailbox` creates missing folders on a real run; a dry run only shows `new:Shop/Ann`.
 
-Forwarding (steps only, Fastmail): `action = { type = "forward", to = "{fwd}", from = "me@example.com" }` sends a copy of the email (as "Fwd: …", original text and HTML included) to each address in `to`; an empty `to` sends nothing. `from` must be one of your Fastmail sending identities (an exact address or a `*@domain` identity), and the API token needs the Email submission permission. A rule that forwards must have `once = true`; each address is recorded the moment it is sent, so an email is never forwarded twice to the same address, and a failed send is retried on the next run. Pair it with `received_after` so turning it on doesn't forward old mail.
+Forwarding (steps only, Fastmail): `action = { type = "forward", to = "{fwd}", from = "me@example.com" }` sends a copy of the email (as "Fwd: …", original text and HTML included) to each address in `to`; an empty `to` sends nothing. `except = "{already}"` leaves out addresses that something else (a Sieve `redirect` that adds a header, say) has already sent it to. `from` must be one of your Fastmail sending identities (an exact address or a `*@domain` identity), and the API token needs the Email submission permission. A rule that forwards must have `once = true`; each address is recorded the moment it is sent, so an email is never forwarded twice to the same address, and a failed send is retried on the next run. Pair it with `received_after` so turning it on doesn't forward old mail.
 
 Rule options: `once = true` handles each email only one time (ids kept in `state/_seen-<rule>.json` for 400 days), so a frequent schedule with a wide `newer_than` never repeats work. Extra filters: `from_any`, `to_any`, `subject_any` (lists, any may match), `body_contains`, `has_keyword`, `not_keyword`, `received_after` / `received_before` (`"2026-01-31"` = midnight in `timezone`, or a full RFC 3339 time).
 

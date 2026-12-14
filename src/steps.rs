@@ -121,6 +121,7 @@ fn valid_keyword(k: &str) -> bool {
 pub fn validate_action(a: &Action, kinds: &[&str], ctx: &str) -> Result<(), String> {
     if !kinds.contains(&a.kind.as_str()) { return Err(format!("{ctx}: unknown action type '{}' (use {})", a.kind, kinds.join("|"))); }
     match a.kind.as_str() {
+        _ if a.except.is_some() && a.kind != "forward" => Err(format!("{ctx}: except only works with forward")),
         _ if a.create && !matches!(a.kind.as_str(), "move" | "add_mailbox") => Err(format!("{ctx}: create only works with move or add_mailbox")),
         "move" | "add_mailbox" | "remove_mailbox" if a.mailbox.is_none() => Err(format!("{ctx}: {} needs mailbox", a.kind)),
         "forward" => {
@@ -137,6 +138,33 @@ pub fn validate_action(a: &Action, kinds: &[&str], ctx: &str) -> Result<(), Stri
 }
 
 /// Checks a rule's steps when the file is validated or saved, so mistakes never reach a run.
+/// Header names the steps read as variables ("header:X-Forwarded-To"), so only those are fetched.
+pub fn header_names(steps: &[Step]) -> Vec<String> {
+    let mut texts: Vec<String> = vec![];
+    for s in steps {
+        if let Some(w) = &s.when { for c in w.to_vec() { texts.push(c.var.clone()); } }
+        if let Some(e) = &s.extract { texts.push(e.from.clone()); }
+        if let Some(r) = &s.remember { texts.push(r.key.clone()); texts.push(r.value.clone()); }
+        if let Some(l) = &s.lookup { texts.push(l.key.clone()); }
+        if let Some(v) = &s.set { texts.push(v.value.clone()); }
+        if let Some(m) = &s.map { texts.push(m.var.clone()); }
+        for a in s.action.iter().chain(s.actions.iter()) {
+            for t in [&a.mailbox, &a.to, &a.from, &a.except].into_iter().flatten() { texts.push(t.clone()); }
+        }
+    }
+    let mut out: Vec<String> = vec![];
+    for t in texts {
+        let names: Vec<String> = if t.contains('{') { tpl_vars(&t) } else { vec![t] };
+        for n in names {
+            if let Some(h) = n.strip_prefix("header:") {
+                let h = h.trim().to_string();   // kept as written: the variable is named exactly like this
+                if !h.is_empty() && !out.contains(&h) { out.push(h); }
+            }
+        }
+    }
+    out
+}
+
 pub fn has_forward(steps: &[Step]) -> bool {
     steps.iter().any(|s| s.action.iter().chain(s.actions.iter()).any(|a| a.kind == "forward"))
 }
@@ -279,10 +307,14 @@ impl Edit {
             }
             "forward" => {
                 let from = render(a.from.as_deref().unwrap_or(""), vars).unwrap_or_default();
+                let skip: Vec<String> = a.except.as_deref().map(|t| render_each(t, vars)).unwrap_or_default().iter()
+                    .flat_map(|x| x.split([',', ' ', ';']).map(|y| y.trim().trim_matches(|c| c == '<' || c == '>').to_ascii_lowercase()).collect::<Vec<_>>())
+                    .filter(|x| x.contains('@')).collect();
                 for to in render_each(a.to.as_deref().unwrap_or(""), vars) {
                     for addr in to.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
                         if !addr.contains('@') { return Err(format!("forward: '{addr}' is not an email address")); }
                         if from.is_empty() { return Err("forward: from is empty".into()); }
+                        if skip.iter().any(|x| x.eq_ignore_ascii_case(addr)) { self.labels.push(format!("skip {addr} (already sent)")); continue; }
                         if !self.forwards.iter().any(|f| f.0.eq_ignore_ascii_case(addr)) {
                             self.forwards.push((addr.to_string(), from.clone()));
                             self.labels.push(format!("forward to {addr}"));
@@ -575,5 +607,24 @@ lookup = { store = "o", key = "{order}", var = "person" }
         v.insert("order".into(), vec!["1".into(), "2".into(), "3".into(), "4".into()]);
         run(&s, &mut v, &mut st, &mut mb).unwrap();
         assert_eq!(v["person"], vec!["Alex", "Sam"]);
+    }
+
+    #[test]
+    fn forward_except_and_headers() {
+        let s = steps(r#"
+[[step]]
+extract = { var = "already", from = "header:X-Forwarded-To", all = true, regex = '([^\s,<>;]+@[^\s,<>;]+)' }
+[[step]]
+action = { type = "forward", to = "{fwd}", except = "{already}", from = "me@example.com" }
+"#);
+        assert_eq!(header_names(&s), vec!["X-Forwarded-To"]);
+        let mut st = Stores::new("/nonexistent/rules.toml");
+        let mut mb = |k: &str, _c: bool| -> Result<String, String> { Ok(k.to_string()) };
+        let mut v: Vars = HashMap::new();
+        v.insert("fwd".into(), vec!["a@example.com".into(), "B@example.com".into()]);
+        v.insert("header:X-Forwarded-To".into(), vec!["<b@example.com>".into()]);
+        let (e, _) = run(&s, &mut v, &mut st, &mut mb).unwrap();
+        assert_eq!(e.forwards, vec![("a@example.com".to_string(), "me@example.com".to_string())]);
+        assert!(e.labels.contains(&"skip B@example.com (already sent)".to_string()));
     }
 }

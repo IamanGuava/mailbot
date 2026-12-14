@@ -111,6 +111,7 @@ pub struct Action {
     pub create: bool,            // move / add_mailbox in steps: create missing folders in the path
     pub to: Option<String>,      // forward: address(es) or a template like "{fwd}"
     pub from: Option<String>,    // forward: one of your Fastmail sending identities
+    pub except: Option<String>,  // forward: addresses to leave out, e.g. "{already}" (already sent by another filter)
 }
 
 struct Jmap {
@@ -389,7 +390,7 @@ trait Backend {
     fn samples(&mut self, ids: &[String], n: usize) -> Vec<String>;
     fn apply(&mut self, f: &Filter, action: &Action, ids: &[String], chunk: usize) -> Result<usize, String>;
     /// For steps: read emails with their text, resolve mailbox names, write per-email changes.
-    fn fetch(&mut self, _ids: &[String]) -> Result<Vec<Msg>, String> { Err(NEEDS_JMAP.into()) }
+    fn fetch(&mut self, _ids: &[String], _headers: &[String]) -> Result<Vec<Msg>, String> { Err(NEEDS_JMAP.into()) }
     fn mailbox(&mut self, _key: &str, _create: bool, _dry: bool) -> Result<String, String> { Err(NEEDS_JMAP.into()) }
     fn set_each(&mut self, _pairs: &[(String, Value)], _chunk: usize) -> Result<usize, String> { Err(NEEDS_JMAP.into()) }
     fn forward(&mut self, _id: &str, _to: &str, _from: &str) -> Result<(), String> { Err(NEEDS_JMAP.into()) }
@@ -408,11 +409,13 @@ impl Backend for Jmap {
             format!("{} | {} | {}", m["receivedAt"].as_str().unwrap_or("?").get(..10).unwrap_or("?"), from, m["subject"].as_str().unwrap_or(""))
         }).collect()).unwrap_or_default()
     }
-    fn fetch(&mut self, ids: &[String]) -> Result<Vec<Msg>, String> {
+    fn fetch(&mut self, ids: &[String], headers: &[String]) -> Result<Vec<Msg>, String> {
         let mut out = vec![];
+        let mut props: Vec<String> = ["subject", "from", "to", "cc", "receivedAt", "textBody", "bodyValues"].iter().map(|x| x.to_string()).collect();
+        for h in headers { props.push(format!("header:{h}:asText:all")); }
         for c in ids.chunks(20) {
             let r = self.call(json!([["Email/get", {"accountId": self.account, "ids": c,
-                "properties": ["subject", "from", "to", "cc", "receivedAt", "textBody", "bodyValues"],
+                "properties": props,
                 "fetchTextBodyValues": true, "maxBodyValueBytes": 262144}, "g"]]))?;
             for m in r[0][1]["list"].as_array().ok_or("Email/get list")? {
                 let mut body = String::new();
@@ -435,6 +438,11 @@ impl Backend for Jmap {
                 put("to", addrs("to").into_iter().chain(addrs("cc")).collect::<Vec<_>>().join(", "));
                 put("text", format!("{subject}\n{body}"));
                 put("body", body);
+                for h in headers {
+                    let vals: Vec<String> = m[format!("header:{h}:asText:all")].as_array().map(|a| a.iter()
+                        .filter_map(|x| x.as_str()).map(|x| x.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+                    if !vals.is_empty() { vars.insert(format!("header:{h}"), vals); }
+                }
                 out.push(Msg { id: m["id"].as_str().unwrap_or("").to_string(), date: m["receivedAt"].as_str().unwrap_or("?").get(..10).unwrap_or("?").to_string(),
                     from, subject, vars });
             }
@@ -503,8 +511,9 @@ fn run_rule(j: &mut dyn Backend, rule: &Rule, chunk: usize, force_dry: bool, wan
     let mut changed = 0;
     let mut samples = vec![];
     let mut failed: Vec<String> = vec![];
+    let headers = steps::header_names(&rule.steps);
     for batch in ids.chunks(20) {
-        let msgs = j.fetch(batch)?;
+        let msgs = j.fetch(batch, &headers)?;
         let mut pairs: Vec<(String, Value)> = vec![];
         let mut sends: Vec<(String, String, String, String)> = vec![]; // id, to, from, what
         for m in msgs {
@@ -628,7 +637,7 @@ fn parse(text: &str) -> Result<(Config, Tz), String> {
         for d in [&r.filter.received_after, &r.filter.received_before].into_iter().flatten() {
             parse_when(d).map_err(|e| format!("rule {}: {e}", r.name))?;
         }
-        for a in &acts { if a.create || a.to.is_some() || a.from.is_some() {
+        for a in &acts { if a.create || a.to.is_some() || a.from.is_some() || a.except.is_some() {
             return Err(format!("rule {}: create, to and from only work inside steps", r.name)); } }
     }
     Ok((cfg, tz))
