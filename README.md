@@ -1,6 +1,6 @@
 # mailbot
 
-A tiny self-hosted mail janitor written in Rust. It runs **schedule- and age-based rules** on your mailbox, such as "mark Inbox mail as read after 7 days" or "archive read newsletters after 30 days", the things mail-server filters can't do because they only act when a message arrives.
+A tiny self-hosted mail janitor written in Rust. It runs **schedule- and age-based rules** on your mailbox, such as "mark Inbox mail as read after 7 days" or "archive read newsletters after 30 days", the things mail-server filters can't do because they only act when a message arrives. With **steps**, a rule can also read each email, pull values out of it, remember them between runs and act on what it finds, such as "learn which person each order number belongs to, then file later refund emails for that order by person". All of it is configured in `rules.toml`, no code changes.
 
 - Static musl binary (~4 MB), `FROM scratch` image, a few MB of RAM while idle
 - Providers: **Fastmail (JMAP)** and **any IMAP server** with an app password (Gmail, Yahoo, iCloud, Outlook/Hotmail, generic)
@@ -8,6 +8,7 @@ A tiny self-hosted mail janitor written in Rust. It runs **schedule- and age-bas
 - Hot reload: edit the file (or use the web UI) and it applies within ~10 s
 - Built-in web UI: syntax-highlighted editor, Validate, Dry run (counts and sample subjects), Format, Save (keeps a `.bak`), and **Run now**
 - Self-maintaining: heartbeat healthcheck, restart policy, small rotating logs
+- Per-email **steps** (Fastmail/JMAP): extract with regex, remember/lookup in small persistent stores, `when` conditions, several actions per email, `once` so each email is handled one time
 - One log line per run: `run rule=... action=... matched=N changed=M dry_run=bool ms=...`
 
 ## Docker Compose quick start
@@ -72,10 +73,10 @@ older_than = "7d"                # m / h / d / w
 # subject_contains = "receipt"
 
 [rule.action]
-type = "mark_read"               # mark_read | mark_unread | flag | unflag | move | archive
+type = "mark_read"               # mark_read | mark_unread | flag | unflag | move | archive | add_mailbox | remove_mailbox | add_keyword | remove_keyword
 # mailbox = "Receipts"           # required for move
 ```
-Unknown keys are rejected, so typos are caught on Validate/Save. If the file is invalid at runtime, the last good rules keep running and the error is logged.
+Per-email logic (extract, remember, lookup, conditions): see [Steps](#steps-per-email-logic). Unknown keys are rejected, so typos are caught on Validate/Save. If the file is invalid at runtime, the last good rules keep running and the error is logged.
 
 | Action | Fastmail (JMAP) | IMAP |
 |---|---|---|
@@ -109,6 +110,65 @@ flagged = false
 type = "move"
 mailbox = "Receipts"
 ```
+
+## Steps (per-email logic)
+A rule with `[[rule.step]]` blocks reads every matched email and runs its steps in order, top to bottom, for that email. Steps need the Fastmail (JMAP) provider. A rule with steps has no `[rule.action]`; actions go inside steps.
+
+Each step does one thing, optionally only `when` its conditions hold:
+
+| Step | What it does |
+|---|---|
+| `extract = { var = "order", regex = '...' }` | first regex match (group 1 if the regex has one) into a variable; `all = true` keeps every match; `from` picks the text to search (default `text`) |
+| `extract = { regex = '(?P<person>...)...(?P<order>...)', all = true }` | named groups: one variable per group, matches kept in step (the n-th order goes with the n-th person) |
+| `remember = { store = "orders", key = "{order}", value = "{person}", keep = "180d" }` | saves key → value in `state/<store>.json` next to `rules.toml`; with several keys and the same number of values they are paired up |
+| `lookup = { store = "orders", key = "{order}", var = "person" }` | reads a remembered value into a variable (tries every value of `{order}`) |
+| `set = { var = "label", value = "Order {order}" }` | sets a variable from a template |
+| `action = { type = "flag" }` or `actions = [ ... ]` | changes this email; several actions are merged into one change |
+| `stop = true` | ends the steps for this email (can sit next to `action(s)`) |
+
+Built-in variables: `text` (subject + body), `subject`, `body` (plain text; HTML is converted), `from` (address), `from_name`, `to` (To and Cc addresses).
+
+Conditions: `when = { var = "person", matches = '^(Ann|Bob)' }`, or a list `when = [ {...}, {...} ]` (all must hold). Each condition takes one or more of `exists = true|false`, `equals = "..."` (case-insensitive), `matches = 'regex'`, `not_matches = 'regex'`. Regexes are case-insensitive; write them in single quotes so backslashes stay as typed.
+
+Actions (rules and steps): `mark_read`, `mark_unread`, `flag`, `unflag`, `move`, `archive`, `add_mailbox` / `remove_mailbox` (keep other folders; `mailbox =` name, role or id), `add_keyword` / `remove_keyword` (`keyword =`). A plain rule can list several with `actions = [ ... ]`.
+
+Rule options: `once = true` handles each email only one time (ids kept in `state/_seen-<rule>.json` for 400 days), so a frequent schedule with a wide `newer_than` never repeats work. Extra filters: `from_any`, `to_any`, `subject_any` (lists, any may match), `body_contains`, `has_keyword`, `not_keyword`.
+
+Dry runs (UI or `--dry-run`) run the steps and show, per email, the variables and the actions they would take; nothing is changed or saved. Rules run in file order, and a later rule sees what an earlier rule remembered in the same run, also in a dry run.
+
+Example: route name-less emails (refunds, payment notices) by the person their order number was shipped to.
+```toml
+[[rule]]                          # 1. learn: "Ann - SPRINGFIELD, IL" + "Order # 111-...": remember order -> Ann
+name = "orders-learn"
+schedule = "*/10 * * * *"
+once = true
+[rule.filter]
+newer_than = "120d"               # first run learns from the last 120 days
+to_any = ["shop@example.com"]
+from_any = ["auto-confirm@amazon.com", "shipment-tracking@amazon.com", "order-update@amazon.com"]
+[[rule.step]]
+extract = { from = "body", all = true, regex = '(?m)^\s*(?P<person>[A-Za-z][A-Za-z.-]*(?: [A-Za-z][A-Za-z.-]*){0,3})\s+-\s+[A-Za-z .-]+,\s*[A-Za-z]{2}\s*\n\s*Order\s*#\s*:?\s*(?P<order>\d{3}-\d{7}-\d{7})' }
+[[rule.step]]
+when = { var = "order", exists = true }
+remember = { store = "orders", key = "{order}", value = "{person}", keep = "180d" }
+
+[[rule]]                          # 2. route: a refund for Ann's order goes to her folder, Inbox, flagged
+name = "orders-route"
+schedule = "*/10 * * * *"
+once = true
+[rule.filter]
+newer_than = "2d"
+to_any = ["shop@example.com"]
+from_any = ["return@amazon.com", "payments-messages@amazon.com"]
+[[rule.step]]
+extract = { var = "order", all = true, regex = '\b(\d{3}-\d{7}-\d{7})\b' }
+[[rule.step]]
+lookup = { store = "orders", key = "{order}", var = "person" }
+[[rule.step]]
+when = { var = "person", matches = '^Ann\b' }
+actions = [{ type = "add_mailbox", mailbox = "Ann" }, { type = "add_mailbox", mailbox = "inbox" }, { type = "flag" }]
+```
+The web UI's `GET /memory` lists the stores and how many entries each holds.
 
 ## Web UI
 `http://localhost:8946/` (env `MAILBOT_UI_PORT`, `0` disables).

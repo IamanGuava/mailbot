@@ -51,8 +51,23 @@ older_than = "7d"                # m h d w
 
 [rule.action]
 type = "mark_read"               # mark_read | mark_unread | flag | unflag | move | archive
-# mailbox = "Archive"            # required for type = "move"</pre>
-<p>mailbot handles scheduled / age-based actions. <b>Dry run</b> uses the text in the box (unsaved) and changes nothing. <b>Run now</b> really runs the <i>saved</i> rules.</p></details>
+# mailbox = "Archive"            # required for type = "move"
+# actions = [{ type = "flag" }, { type = "add_mailbox", mailbox = "Later" }]   # several actions
+
+# once = true                    # rule option: handle each email only one time
+# filter extras: from_any / to_any / subject_any = [...], body_contains, has_keyword, not_keyword
+
+# Per-email steps (instead of [rule.action]); run top to bottom for each email:
+# [[rule.step]]
+# extract  = { var = "order", regex = '(\d{3}-\d{7}-\d{7})', all = true }   # or named groups (?P<name>...)
+# [[rule.step]]
+# lookup   = { store = "orders", key = "{order}", var = "person" }   # remember = { store, key, value, keep = "180d" }
+# [[rule.step]]
+# when     = { var = "person", matches = '^Ann' }   # exists / equals / matches / not_matches; list = all
+# actions  = [{ type = "add_mailbox", mailbox = "Ann" }, { type = "flag" }]
+# stop     = true
+# variables: text, subject, body, from, from_name, to, plus any you set. Full docs: README "Steps".</pre>
+<p>mailbot handles scheduled / age-based actions and per-email steps with memory (stored in <code>state/</code> next to rules.toml). <b>Dry run</b> uses the text in the box (unsaved) and changes nothing. <b>Run now</b> really runs the <i>saved</i> rules.</p></details>
 </main><script>
 const t=document.getElementById('t'),o=document.getElementById('o'),hl=document.getElementById('hl'),gut=document.getElementById('gut'),rt=document.getElementById('rt');
 function show(h,c){o.className=c||'';o.innerHTML=h}

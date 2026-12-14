@@ -1,10 +1,14 @@
 //! mailbot: tiny JMAP (Fastmail) rule runner. Filters + actions in rules.toml, cron schedule per rule.
+//! Rules can also run per-email steps (extract, remember, lookup, when, actions); see steps.rs.
 use chrono::{DateTime, Duration as CDur, Utc};
 use chrono_tz::Tz;
 use croner::Cron;
 use serde::Deserialize;
 use serde_json::{json, Value};
 mod imap;
+mod state;
+mod steps;
+use state::Stores;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Mutex;
@@ -40,7 +44,27 @@ struct Rule {
     limit: Option<usize>, // max emails touched per run
     #[serde(default)]
     filter: Filter,
-    action: Action,
+    #[serde(default)]
+    action: Option<Action>,
+    #[serde(default)]
+    actions: Vec<Action>,       // several actions, applied in order to every match
+    #[serde(default)]
+    once: bool,                 // handle each email only once (remembered in state/_seen-<rule>.json)
+    #[serde(default, rename = "step")]
+    steps: Vec<steps::Step>,    // per-email steps instead of action(s)
+}
+
+impl Rule {
+    fn all_actions(&self) -> Vec<Action> { self.action.iter().cloned().chain(self.actions.iter().cloned()).collect() }
+    /// Short description for logs and the UI.
+    fn label(&self) -> String {
+        if !self.steps.is_empty() { return format!("{} steps", self.steps.len()); }
+        self.all_actions().iter().map(|a| a.kind.clone()).collect::<Vec<_>>().join("+")
+    }
+    fn seen_store(&self) -> String {
+        let n: String = self.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(50).collect();
+        format!("_seen-{n}")
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -54,14 +78,31 @@ struct Filter {
     from: Option<String>,
     to: Option<String>,
     subject_contains: Option<String>,
+    #[serde(default)]
+    from_any: Vec<String>,        // any of these senders (OR)
+    #[serde(default)]
+    to_any: Vec<String>,          // any of these recipients (OR; To/Cc/Bcc)
+    #[serde(default)]
+    subject_any: Vec<String>,     // subject contains any of these (OR)
+    body_contains: Option<String>,
+    has_keyword: Option<String>,
+    not_keyword: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl Filter {
+    fn uses_jmap_only(&self) -> bool {
+        !self.from_any.is_empty() || !self.to_any.is_empty() || !self.subject_any.is_empty()
+            || self.body_contains.is_some() || self.has_keyword.is_some() || self.not_keyword.is_some()
+    }
+}
+
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct Action {
+pub struct Action {
     #[serde(rename = "type")]
-    kind: String, // mark_read | mark_unread | flag | unflag | move | archive
-    mailbox: Option<String>, // target for move
+    pub kind: String, // mark_read | mark_unread | flag | unflag | move | archive | add_mailbox | remove_mailbox | add_keyword | remove_keyword
+    pub mailbox: Option<String>, // target for move / add_mailbox / remove_mailbox
+    pub keyword: Option<String>, // for add_keyword / remove_keyword
 }
 
 struct Jmap {
@@ -77,7 +118,7 @@ fn log(msg: &str) {
     println!("{} {}", Utc::now().with_timezone(&tz).format("%Y-%m-%d %H:%M:%S %Z"), msg);
 }
 
-fn parse_dur(s: &str) -> Result<CDur, String> {
+pub fn parse_dur(s: &str) -> Result<CDur, String> {
     let s = s.trim();
     let (n, u) = s.split_at(s.len().saturating_sub(1));
     let n: i64 = n.parse().map_err(|_| format!("bad duration '{s}'"))?;
@@ -150,6 +191,13 @@ impl Jmap {
         if let Some(v) = &f.from { conds.push(json!({"from": v})); }
         if let Some(v) = &f.to { conds.push(json!({"to": v})); }
         if let Some(v) = &f.subject_contains { conds.push(json!({"subject": v})); }
+        let any = |key: &str, vals: &[String]| json!({"operator": "OR", "conditions": vals.iter().map(|v| json!({ key: v })).collect::<Vec<_>>()});
+        if !f.from_any.is_empty() { conds.push(any("from", &f.from_any)); }
+        if !f.to_any.is_empty() { conds.push(any("to", &f.to_any)); }
+        if !f.subject_any.is_empty() { conds.push(any("subject", &f.subject_any)); }
+        if let Some(v) = &f.body_contains { conds.push(json!({"body": v})); }
+        if let Some(v) = &f.has_keyword { conds.push(json!({"hasKeyword": v.to_lowercase()})); }
+        if let Some(v) = &f.not_keyword { conds.push(json!({"notKeyword": v.to_lowercase()})); }
         let filter = json!({"operator": "AND", "conditions": conds});
         let mut ids: Vec<String> = vec![];
         let page = 500usize;
@@ -171,10 +219,15 @@ impl Jmap {
     }
 
     fn set_chunks(&self, ids: &[String], patch: &Value, chunk: usize) -> Result<usize, String> {
+        let pairs: Vec<(String, Value)> = ids.iter().map(|id| (id.clone(), patch.clone())).collect();
+        self.set_each(&pairs, chunk)
+    }
+
+    fn set_each(&self, pairs: &[(String, Value)], chunk: usize) -> Result<usize, String> {
         let mut changed = 0;
-        for c in ids.chunks(chunk.min(self.max_set).max(1)) {
+        for c in pairs.chunks(chunk.min(self.max_set).max(1)) {
             let mut upd = serde_json::Map::new();
-            for id in c { upd.insert(id.clone(), patch.clone()); }
+            for (id, p) in c { upd.insert(id.clone(), p.clone()); }
             let r = self.call(json!([["Email/set", {"accountId": self.account, "update": upd}, "s"]]))?;
             changed += r[0][1]["updated"].as_object().map(|o| o.len()).unwrap_or(0);
             if let Some(nu) = r[0][1]["notUpdated"].as_object() {
@@ -188,11 +241,19 @@ impl Jmap {
 struct Outcome { matched: usize, changed: usize, samples: Vec<String> }
 
 /// A mail provider: find matching message ids, optionally describe a few, apply a rule's action.
+/// One email as the steps see it.
+struct Msg { id: String, date: String, from: String, subject: String, vars: steps::Vars }
+
 trait Backend {
     fn query(&mut self, f: &Filter, limit: Option<usize>) -> Result<Vec<String>, String>;
     fn samples(&mut self, ids: &[String], n: usize) -> Vec<String>;
-    fn apply(&mut self, rule: &Rule, ids: &[String], chunk: usize) -> Result<usize, String>;
+    fn apply(&mut self, f: &Filter, action: &Action, ids: &[String], chunk: usize) -> Result<usize, String>;
+    /// For steps: read emails with their text, resolve mailbox names, write per-email changes.
+    fn fetch(&mut self, _ids: &[String]) -> Result<Vec<Msg>, String> { Err(NEEDS_JMAP.into()) }
+    fn mailbox(&mut self, _key: &str) -> Result<String, String> { Err(NEEDS_JMAP.into()) }
+    fn set_each(&mut self, _pairs: &[(String, Value)], _chunk: usize) -> Result<usize, String> { Err(NEEDS_JMAP.into()) }
 }
+const NEEDS_JMAP: &str = "steps and the newer filters/actions need the Fastmail (JMAP) provider";
 
 impl Backend for Jmap {
     fn query(&mut self, f: &Filter, limit: Option<usize>) -> Result<Vec<String>, String> { self.jquery(f, limit) }
@@ -206,18 +267,59 @@ impl Backend for Jmap {
             format!("{} | {} | {}", m["receivedAt"].as_str().unwrap_or("?").get(..10).unwrap_or("?"), from, m["subject"].as_str().unwrap_or(""))
         }).collect()).unwrap_or_default()
     }
-    fn apply(&mut self, rule: &Rule, ids: &[String], chunk: usize) -> Result<usize, String> {
-        let patch = match rule.action.kind.as_str() {
+    fn fetch(&mut self, ids: &[String]) -> Result<Vec<Msg>, String> {
+        let mut out = vec![];
+        for c in ids.chunks(20) {
+            let r = self.call(json!([["Email/get", {"accountId": self.account, "ids": c,
+                "properties": ["subject", "from", "to", "cc", "receivedAt", "textBody", "bodyValues"],
+                "fetchTextBodyValues": true, "maxBodyValueBytes": 262144}, "g"]]))?;
+            for m in r[0][1]["list"].as_array().ok_or("Email/get list")? {
+                let mut body = String::new();
+                for part in m["textBody"].as_array().cloned().unwrap_or_default() {
+                    let pid = part["partId"].as_str().unwrap_or("");
+                    let v = m["bodyValues"][pid]["value"].as_str().unwrap_or("");
+                    let t = if part["type"].as_str().unwrap_or("").eq_ignore_ascii_case("text/html") { steps::html_to_text(v) } else { v.to_string() };
+                    if !body.is_empty() { body.push('\n'); }
+                    body.push_str(&t);
+                }
+                let addrs = |k: &str| m[k].as_array().map(|a| a.iter().filter_map(|x| x["email"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+                let from = addrs("from").first().cloned().unwrap_or_default();
+                let subject = m["subject"].as_str().unwrap_or("").to_string();
+                let mut vars: steps::Vars = HashMap::new();
+                let mut put = |k: &str, v: String| { if !v.is_empty() { vars.insert(k.to_string(), vec![v]); } };
+                put("subject", subject.clone());
+                put("from", from.clone());
+                put("from_name", m["from"][0]["name"].as_str().unwrap_or("").to_string());
+                put("to", addrs("to").into_iter().chain(addrs("cc")).collect::<Vec<_>>().join(", "));
+                put("text", format!("{subject}\n{body}"));
+                put("body", body);
+                out.push(Msg { id: m["id"].as_str().unwrap_or("").to_string(), date: m["receivedAt"].as_str().unwrap_or("?").get(..10).unwrap_or("?").to_string(),
+                    from, subject, vars });
+            }
+        }
+        Ok(out)
+    }
+    fn mailbox(&mut self, key: &str) -> Result<String, String> { self.mailbox_id(key) }
+    fn set_each(&mut self, pairs: &[(String, Value)], chunk: usize) -> Result<usize, String> { Jmap::set_each(self, pairs, chunk) }
+    fn apply(&mut self, f: &Filter, action: &Action, ids: &[String], chunk: usize) -> Result<usize, String> {
+        let kw = |k: &Option<String>| k.as_deref().map(|s| s.to_lowercase()).ok_or_else(|| format!("{} needs keyword", action.kind));
+        let patch = match action.kind.as_str() {
             "mark_read" => json!({"keywords/$seen": true}),
             "mark_unread" => json!({"keywords/$seen": null}),
             "flag" => json!({"keywords/$flagged": true}),
             "unflag" => json!({"keywords/$flagged": null}),
+            "add_keyword" => json!({ format!("keywords/{}", kw(&action.keyword)?): true }),
+            "remove_keyword" => json!({ format!("keywords/{}", kw(&action.keyword)?): null }),
+            "add_mailbox" | "remove_mailbox" => {
+                let id = self.mailbox_id(action.mailbox.as_deref().ok_or("needs action.mailbox")?)?;
+                json!({ format!("mailboxIds/{id}"): if action.kind == "add_mailbox" { Value::Bool(true) } else { Value::Null } })
+            }
             "move" | "archive" => {
-                let target = if rule.action.kind == "archive" { "archive".to_string() } else {
-                    rule.action.mailbox.clone().ok_or("move needs action.mailbox")? };
+                let target = if action.kind == "archive" { "archive".to_string() } else {
+                    action.mailbox.clone().ok_or("move needs action.mailbox")? };
                 let dst = self.mailbox_id(&target)?;
                 let mut p = serde_json::Map::new();
-                if let Some(src) = &rule.filter.mailbox {
+                if let Some(src) = &f.mailbox {
                     let s = self.mailbox_id(src)?;
                     if s != dst { p.insert(format!("mailboxIds/{s}"), Value::Null); }
                     p.insert(format!("mailboxIds/{dst}"), Value::Bool(true));
@@ -232,16 +334,46 @@ impl Backend for Jmap {
     }
 }
 
-fn run_rule(j: &mut dyn Backend, rule: &Rule, chunk: usize, force_dry: bool, want_samples: bool) -> Result<Outcome, String> {
-    let ids = j.query(&rule.filter, rule.limit)?;
+fn run_rule(j: &mut dyn Backend, rule: &Rule, chunk: usize, force_dry: bool, want_samples: bool, stores: &mut Stores) -> Result<Outcome, String> {
+    let mut ids = j.query(&rule.filter, rule.limit)?;
+    let seen = rule.seen_store();
+    if rule.once { ids.retain(|id| !stores.has(&seen, id)); }
     let matched = ids.len();
     let dry = rule.dry_run || force_dry;
-    if dry || matched == 0 {
-        let samples = if dry && want_samples && matched > 0 { j.samples(&ids, 5) } else { vec![] };
-        return Ok(Outcome { matched, changed: 0, samples });
+    if matched == 0 { return Ok(Outcome { matched, changed: 0, samples: vec![] }); }
+    let (changed, samples) = if rule.steps.is_empty() {
+        if dry {
+            (0, if want_samples { j.samples(&ids, 5) } else { vec![] })
+        } else {
+            let mut changed = 0;
+            for a in rule.all_actions() { changed = changed.max(j.apply(&rule.filter, &a, &ids, chunk)?); }
+            (changed, vec![])
+        }
+    } else {
+        let msgs = j.fetch(&ids)?;
+        let mut pairs: Vec<(String, Value)> = vec![];
+        let mut samples = vec![];
+        for m in msgs {
+            let mut vars = m.vars;
+            let (edit, touched) = {
+                let mut mb = |k: &str| j.mailbox(k);
+                steps::run(&rule.steps, &mut vars, stores, &mut mb).map_err(|e| format!("{} ({}): {e}", m.subject, m.date))?
+            };
+            if want_samples && samples.len() < 10 {
+                let vals: Vec<String> = touched.iter().map(|k| format!("{k}={}", vars.get(k).map(|v| v.join("/")).unwrap_or_else(|| "-".into()))).collect();
+                samples.push(format!("{} | {} | {} | {} | {}", m.date, m.from, m.subject, vals.join(" "),
+                    if edit.labels.is_empty() { "no action".to_string() } else { edit.labels.join(", ") }));
+            }
+            if !edit.is_empty() { pairs.push((m.id.clone(), edit.patch())); }
+        }
+        let changed = if dry || pairs.is_empty() { 0 } else { j.set_each(&pairs, chunk)? };
+        (changed, samples)
+    };
+    if !dry {
+        if rule.once { for id in &ids { stores.put(&seen, id, "", 400 * 86400); } }
+        stores.commit()?;
     }
-    let changed = j.apply(rule, &ids, chunk)?;
-    Ok(Outcome { matched, changed, samples: vec![] })
+    Ok(Outcome { matched, changed, samples })
 }
 
 fn env(k: &str) -> Option<String> { std::env::var(k).ok().filter(|v| !v.is_empty()) }
@@ -280,17 +412,20 @@ fn connect_backend() -> Result<Box<dyn Backend>, String> {
 struct RunRes { name: String, action: String, matched: usize, changed: usize, dry: bool, error: Option<String> }
 
 /// Runs the given saved rules (all enabled, or just the one named). Serialized by RUN_LOCK so UI and scheduler never overlap.
-fn execute(cfg: &Config, only: Option<&str>, force_dry: bool) -> Vec<RunRes> {
+fn execute(cfg: &Config, path: &str, only: Option<&str>, force_dry: bool) -> Vec<RunRes> {
     let _g = RUN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut out = vec![];
     let mut j = match connect_backend() { Ok(j) => j, Err(e) => { log(&format!("error: {e}")); return out; } };
+    // one memory for the whole run: a later rule sees what an earlier one remembered (even in a dry run, where nothing is saved)
+    let mut stores = Stores::new(path);
     for r in cfg.rules.iter().filter(|r| r.enabled != Some(false) && only.map_or(true, |o| o == r.name)) {
         let t = std::time::Instant::now();
         let dry = r.dry_run || force_dry;
-        let mut res = RunRes { name: r.name.clone(), action: r.action.kind.clone(), matched: 0, changed: 0, dry, error: None };
-        match run_rule(&mut *j, r, cfg.chunk_size, force_dry, false) {
+        let mut res = RunRes { name: r.name.clone(), action: r.label(), matched: 0, changed: 0, dry, error: None };
+        match run_rule(&mut *j, r, cfg.chunk_size, force_dry, dry, &mut stores) {
             Ok(o) => { res.matched = o.matched; res.changed = o.changed;
-                log(&format!("run rule={} action={} matched={} changed={} dry_run={} ms={}", r.name, r.action.kind, o.matched, o.changed, dry, t.elapsed().as_millis())); }
+                log(&format!("run rule={} action={} matched={} changed={} dry_run={} ms={}", r.name, r.label(), o.matched, o.changed, dry, t.elapsed().as_millis()));
+                for smp in o.samples { log(&format!("  dry_run rule={} {smp}", r.name)); } }
             Err(e) => { log(&format!("run rule={} error: {e}", r.name)); res.error = Some(e); }
         }
         out.push(res);
@@ -298,7 +433,7 @@ fn execute(cfg: &Config, only: Option<&str>, force_dry: bool) -> Vec<RunRes> {
     out
 }
 
-const KINDS: [&str; 6] = ["mark_read", "mark_unread", "flag", "unflag", "move", "archive"];
+const KINDS: [&str; 10] = steps::STEP_KINDS;
 
 fn parse(text: &str) -> Result<(Config, Tz), String> {
     let cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -307,8 +442,14 @@ fn parse(text: &str) -> Result<(Config, Tz), String> {
     for r in &cfg.rules {
         if !seen.insert(r.name.clone()) { return Err(format!("duplicate rule name '{}'", r.name)); }
         Cron::new(&r.schedule).parse().map_err(|e| format!("rule {}: bad schedule: {e}", r.name))?;
-        if !KINDS.contains(&r.action.kind.as_str()) { return Err(format!("rule {}: unknown action type '{}' (use {})", r.name, r.action.kind, KINDS.join("|"))); }
-        if r.action.kind == "move" && r.action.mailbox.is_none() { return Err(format!("rule {}: move needs action.mailbox", r.name)); }
+        let acts = r.all_actions();
+        if r.steps.is_empty() {
+            if acts.is_empty() { return Err(format!("rule {}: needs [rule.action], actions = [...] or [[rule.step]]", r.name)); }
+            for a in &acts { steps::validate_action(a, &KINDS, &format!("rule {}", r.name))?; }
+        } else {
+            if !acts.is_empty() { return Err(format!("rule {}: with steps, put actions inside a step", r.name)); }
+            steps::validate(&r.steps, &r.name)?;
+        }
         for d in [&r.filter.older_than, &r.filter.newer_than].into_iter().flatten() {
             parse_dur(d).map_err(|e| format!("rule {}: {e}", r.name))?;
         }
@@ -357,11 +498,16 @@ fn handle(mut req: tiny_http::Request, path: &str) {
     if method == "POST" { let _ = req.as_reader().take(262_144).read_to_string(&mut body); }
     match (method.as_str(), url.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => reply(req, 200, "text/html; charset=utf-8", UI_HTML.to_string()),
+        ("GET", "/memory") => {
+            let mut st = Stores::new(path);
+            let list: Vec<Value> = st.summary().into_iter().map(|(n, c)| json!({"store": n, "entries": c})).collect();
+            reply(req, 200, "application/json", json!({"ok": true, "stores": list}).to_string())
+        }
         ("GET", "/rules") => reply(req, 200, "text/plain; charset=utf-8", std::fs::read_to_string(path).unwrap_or_default()),
         ("POST", "/validate") => match parse(&body) {
             Err(e) => jerr(req, e),
             Ok((cfg, tz)) => {
-                let rules: Vec<Value> = cfg.rules.iter().map(|r| json!({"name": r.name, "action": r.action.kind,
+                let rules: Vec<Value> = cfg.rules.iter().map(|r| json!({"name": r.name, "action": r.label(),
                     "next": if r.enabled == Some(false) { "disabled".to_string() } else { format!("{}{}", fmt_t(next_after(r, tz), tz), if r.dry_run { " (dry_run)" } else { "" }) }})).collect();
                 reply(req, 200, "application/json", json!({"ok": true, "message": format!("valid: {} rules", cfg.rules.len()), "rules": rules}).to_string());
             }
@@ -372,11 +518,13 @@ fn handle(mut req: tiny_http::Request, path: &str) {
                 Err(e) => jerr(req, e),
                 Ok(mut j) => {
                     let mut out = vec![];
+                    let _g = RUN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut stores = Stores::new(path); // shared across rules so a dry run sees what earlier rules would remember; never committed
                     for r in &cfg.rules {
-                        if r.enabled == Some(false) { out.push(json!({"name": r.name, "action": r.action.kind, "note": "disabled"})); continue; }
-                        match run_rule(&mut *j, r, cfg.chunk_size, true, true) {
-                            Ok(o) => out.push(json!({"name": r.name, "action": r.action.kind, "matched": o.matched, "samples": o.samples})),
-                            Err(e) => out.push(json!({"name": r.name, "action": r.action.kind, "note": format!("error: {e}")})),
+                        if r.enabled == Some(false) { out.push(json!({"name": r.name, "action": r.label(), "note": "disabled"})); continue; }
+                        match run_rule(&mut *j, r, cfg.chunk_size, true, true, &mut stores) {
+                            Ok(o) => out.push(json!({"name": r.name, "action": r.label(), "matched": o.matched, "samples": o.samples})),
+                            Err(e) => out.push(json!({"name": r.name, "action": r.label(), "note": format!("error: {e}")})),
                         }
                     }
                     log("ui: dry run executed (nothing changed)");
@@ -391,7 +539,7 @@ fn handle(mut req: tiny_http::Request, path: &str) {
                     if !cfg.rules.iter().any(|r| &r.name == n && r.enabled != Some(false)) { jerr(req, format!("no enabled saved rule named '{n}'")); return; }
                 }
                 log(&format!("ui: run now ({})", qrule.as_deref().unwrap_or("all rules")));
-                let res = execute(&cfg, qrule.as_deref(), false);
+                let res = execute(&cfg, path, qrule.as_deref(), false);
                 let rules: Vec<Value> = res.iter().map(|r| json!({"name": r.name, "action": r.action, "matched": r.matched, "changed": r.changed,
                     "note": r.error.as_ref().map(|e| format!("error: {e}")).unwrap_or_else(|| if r.dry { "dry_run: nothing changed".into() } else { String::new() })})).collect();
                 reply(req, 200, "application/json", json!({"ok": true, "message": "run finished", "rules": rules, "run": true}).to_string());
@@ -447,7 +595,7 @@ fn main() {
     if let Err(e) = env_check() { eprintln!("{e}"); std::process::exit(2); }
 
     if once {
-        match load(&path) { Ok((cfg, _)) => { execute(&cfg, only.as_deref(), force_dry); }, Err(e) => { eprintln!("{e}"); std::process::exit(2); } }
+        match load(&path) { Ok((cfg, _)) => { execute(&cfg, &path, only.as_deref(), force_dry); }, Err(e) => { eprintln!("{e}"); std::process::exit(2); } }
         return;
     }
 
@@ -493,7 +641,7 @@ fn main() {
             if now >= due {
                 reload(&mut cfg, &mut tz, &mut mtime, true); // always use the freshest rules for a run
                 if let Some(r) = cfg.rules.iter().find(|r| r.name == name && r.enabled != Some(false)) {
-                    execute(&cfg, Some(&r.name), force_dry);
+                    execute(&cfg, &path, Some(&r.name), force_dry);
                     let t = next_after(r, tz);
                     log(&format!("next run rule={} at {}", r.name, fmt_t(t, tz)));
                     next.insert(format!("{}|{}|{}", r.name, r.schedule, cfg.timezone), t);

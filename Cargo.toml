@@ -1,8 +1,8 @@
 [package]
 name = "mailbot"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Tiny Fastmail JMAP rule runner (age/schedule-based mail actions)"
+description = "Tiny Fastmail JMAP rule runner (schedule-based mail actions, per-email steps with memory)"
 
 [dependencies]
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
@@ -15,6 +15,7 @@ croner = "2"
 tiny_http = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 
 [profile.release]
 opt-level = "s"

@@ -1,6 +1,6 @@
 //! Minimal IMAP4rev1 backend (TLS via rustls, implicit TLS on port 993). Password / app-password login only.
 #![allow(deprecated)]
-use crate::{parse_dur, Backend, Filter, Rule};
+use crate::{parse_dur, Action, Backend, Filter, NEEDS_JMAP};
 use chrono::Utc;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -130,6 +130,7 @@ fn text(s: &str) -> Result<String, String> {
 
 impl Backend for Imap {
     fn query(&mut self, f: &Filter, limit: Option<usize>) -> Result<Vec<String>, String> {
+        if f.uses_jmap_only() { return Err(NEEDS_JMAP.into()); }
         let m = self.mbox(f.mailbox.as_deref().unwrap_or("INBOX"))?;
         self.select(&m)?;
         let mut c: Vec<String> = vec![];
@@ -160,12 +161,12 @@ impl Backend for Imap {
         }).collect()
     }
 
-    fn apply(&mut self, rule: &Rule, ids: &[String], chunk: usize) -> Result<usize, String> {
-        let src = self.mbox(rule.filter.mailbox.as_deref().unwrap_or("INBOX"))?;
+    fn apply(&mut self, f: &Filter, action: &Action, ids: &[String], chunk: usize) -> Result<usize, String> {
+        let src = self.mbox(f.mailbox.as_deref().unwrap_or("INBOX"))?;
         self.select(&src)?;
-        let kind = rule.action.kind.as_str();
+        let kind = action.kind.as_str();
         let dst = match kind {
-            "move" => Some(self.mbox(rule.action.mailbox.as_deref().ok_or("move needs action.mailbox")?)?),
+            "move" => Some(self.mbox(action.mailbox.as_deref().ok_or("move needs action.mailbox")?)?),
             "archive" => Some(self.mbox("archive")?),
             _ => None,
         };
@@ -187,6 +188,7 @@ impl Backend for Imap {
                         self.run(&format!("UID EXPUNGE {set}"))?;
                     } else { return Err("server supports neither MOVE nor UIDPLUS".into()); }
                 }
+                "add_mailbox" | "remove_mailbox" | "add_keyword" | "remove_keyword" => return Err(NEEDS_JMAP.into()),
                 k => return Err(format!("unknown action '{k}'")),
             }
             changed += c.len();
