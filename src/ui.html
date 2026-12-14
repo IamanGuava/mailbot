@@ -64,9 +64,12 @@ type = "mark_read"               # mark_read | mark_unread | flag | unflag | mov
 # lookup   = { store = "orders", key = "{order}", var = "person" }   # remember = { store, key, value, keep = "180d" }
 # [[rule.step]]
 # when     = { var = "person", matches = '^Ann' }   # exists / equals / matches / not_matches; list = all
-# actions  = [{ type = "add_mailbox", mailbox = "Ann" }, { type = "flag" }]
+# map      = { var = "person", to = "who", default = "Pat", cases = [{ matches = '^Ann', value = "Ann" }] }
+# actions  = [{ type = "add_mailbox", mailbox = "Shop/{who}", create = true }, { type = "flag" }]
+# action   = { type = "forward", to = "{fwd}", from = "me@example.com" }   # needs once = true
+# filter extras: received_after = "2026-01-31", received_before = "..."
 # stop     = true
-# variables: text, subject, body, from, from_name, to, plus any you set. Full docs: README "Steps".</pre>
+# variables: text, subject, body, from, from_name, to, received, plus any you set. Full docs: README "Steps".</pre>
 <p>mailbot handles scheduled / age-based actions and per-email steps with memory (stored in <code>state/</code> next to rules.toml). <b>Dry run</b> uses the text in the box (unsaved) and changes nothing. <b>Run now</b> really runs the <i>saved</i> rules.</p></details>
 </main><script>
 const t=document.getElementById('t'),o=document.getElementById('o'),hl=document.getElementById('hl'),gut=document.getElementById('gut'),rt=document.getElementById('rt');

@@ -123,16 +123,25 @@ Each step does one thing, optionally only `when` its conditions hold:
 | `remember = { store = "orders", key = "{order}", value = "{person}", keep = "180d" }` | saves key → value in `state/<store>.json` next to `rules.toml`; with several keys and the same number of values they are paired up |
 | `lookup = { store = "orders", key = "{order}", var = "person" }` | reads a remembered value into a variable (tries every value of `{order}`) |
 | `set = { var = "label", value = "Order {order}" }` | sets a variable from a template |
+| `map = { var = "person", to = "who", default = "Pat", cases = [{ matches = '^(Sam\|Samantha)', value = "Sam" }] }` | turns each value into another: first matching case wins; no match (or no value at all) gives `default`, or keeps the value when there is no default; a case with `value = ""` drops it |
 | `action = { type = "flag" }` or `actions = [ ... ]` | changes this email; several actions are merged into one change |
 | `stop = true` | ends the steps for this email (can sit next to `action(s)`) |
 
-Built-in variables: `text` (subject + body), `subject`, `body` (plain text; HTML is converted), `from` (address), `from_name`, `to` (To and Cc addresses).
+Built-in variables: `text` (subject + body), `subject`, `body` (plain text; HTML is converted), `from` (address), `from_name`, `to` (To and Cc addresses), `received` (time received, RFC 3339).
+
+A variable can hold several values (an email with two orders). `{var}` in a template joins them with `/`, except in `add_mailbox`, `remove_mailbox` and `forward`, which act once per value: `mailbox = "Shop/{who}"` with `who` = Ann and Sam adds both `Shop/Ann` and `Shop/Sam`.
 
 Conditions: `when = { var = "person", matches = '^(Ann|Bob)' }`, or a list `when = [ {...}, {...} ]` (all must hold). Each condition takes one or more of `exists = true|false`, `equals = "..."` (case-insensitive), `matches = 'regex'`, `not_matches = 'regex'`. Regexes are case-insensitive; write them in single quotes so backslashes stay as typed.
 
 Actions (rules and steps): `mark_read`, `mark_unread`, `flag`, `unflag`, `move`, `archive`, `add_mailbox` / `remove_mailbox` (keep other folders; `mailbox =` name, role or id), `add_keyword` / `remove_keyword` (`keyword =`). A plain rule can list several with `actions = [ ... ]`.
 
-Rule options: `once = true` handles each email only one time (ids kept in `state/_seen-<rule>.json` for 400 days), so a frequent schedule with a wide `newer_than` never repeats work. Extra filters: `from_any`, `to_any`, `subject_any` (lists, any may match), `body_contains`, `has_keyword`, `not_keyword`.
+Mailbox paths: `mailbox = "Shop/Ann"` walks folders by name (the first part may also be a role or an id). In steps, `create = true` on `move` / `add_mailbox` creates missing folders on a real run; a dry run only shows `new:Shop/Ann`.
+
+Forwarding (steps only, Fastmail): `action = { type = "forward", to = "{fwd}", from = "me@example.com" }` sends a copy of the email (as "Fwd: …", original text and HTML included) to each address in `to`; an empty `to` sends nothing. `from` must be one of your Fastmail sending identities (an exact address or a `*@domain` identity), and the API token needs the Email submission permission. A rule that forwards must have `once = true`; each address is recorded the moment it is sent, so an email is never forwarded twice to the same address, and a failed send is retried on the next run. Pair it with `received_after` so turning it on doesn't forward old mail.
+
+Rule options: `once = true` handles each email only one time (ids kept in `state/_seen-<rule>.json` for 400 days), so a frequent schedule with a wide `newer_than` never repeats work. Extra filters: `from_any`, `to_any`, `subject_any` (lists, any may match), `body_contains`, `has_keyword`, `not_keyword`, `received_after` / `received_before` (`"2026-01-31"` = midnight in `timezone`, or a full RFC 3339 time).
+
+Backlogs: with `once = true` and `limit`, each run takes the next `limit` unhandled emails, oldest first, so a rule with no date filter works through all old mail over several runs. Progress is saved every 20 emails.
 
 Dry runs (UI or `--dry-run`) run the steps and show, per email, the variables and the actions they would take; nothing is changed or saved. Rules run in file order, and a later rule sees what an earlier rule remembered in the same run, also in a dry run.
 
@@ -168,6 +177,42 @@ lookup = { store = "orders", key = "{order}", var = "person" }
 when = { var = "person", matches = '^Ann\b' }
 actions = [{ type = "add_mailbox", mailbox = "Ann" }, { type = "add_mailbox", mailbox = "inbox" }, { type = "flag" }]
 ```
+Example: file every shop email into a folder per person and forward new ones to that person.
+```toml
+[[rule]]                          # every email ever: Shop/<name>, folders made as needed
+name = "shop-sort"
+schedule = "*/10 * * * *"
+once = true
+limit = 300
+[rule.filter]
+to_any = ["shop@example.com"]
+[[rule.step]]
+extract = { var = "order", all = true, regex = '\b(\d{3}-\d{7}-\d{7})\b' }
+[[rule.step]]
+lookup = { store = "orders", key = "{order}", var = "person" }
+[[rule.step]]
+map = { var = "person", to = "who", default = "Pat", cases = [{ matches = '^Ann\b', value = "Ann" }, { matches = '^Sam', value = "Sam" }] }
+[[rule.step]]
+action = { type = "add_mailbox", mailbox = "Shop/{who}", create = true }
+
+[[rule]]                          # from Jan 31 on: forward to the person, keep mine in the Inbox
+name = "shop-forward"
+schedule = "*/10 * * * *"
+once = true
+dry_run = true                    # check the dry run first
+[rule.filter]
+to_any = ["shop@example.com"]
+received_after = "2026-01-31"
+[[rule.step]]
+extract = { var = "order", all = true, regex = '\b(\d{3}-\d{7}-\d{7})\b' }
+[[rule.step]]
+lookup = { store = "orders", key = "{order}", var = "person" }
+[[rule.step]]
+map = { var = "person", to = "fwd", default = "pat@example.net", cases = [{ matches = '^Me\b', value = "" }, { matches = '^Sam', value = "sam@example.net" }] }
+[[rule.step]]
+action = { type = "forward", to = "{fwd}", from = "me@example.com" }
+```
+
 The web UI's `GET /memory` lists the stores and how many entries each holds.
 
 ## Web UI

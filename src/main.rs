@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const HEARTBEAT: &str = "/run/mailbot/heartbeat";
 const SESSION_URL: &str = "https://api.fastmail.com/jmap/session";
 const USING: [&str; 2] = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"];
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,12 +88,15 @@ struct Filter {
     body_contains: Option<String>,
     has_keyword: Option<String>,
     not_keyword: Option<String>,
+    received_after: Option<String>,  // "2026-12-13" (midnight in the config timezone) or RFC 3339
+    received_before: Option<String>,
 }
 
 impl Filter {
     fn uses_jmap_only(&self) -> bool {
         !self.from_any.is_empty() || !self.to_any.is_empty() || !self.subject_any.is_empty()
             || self.body_contains.is_some() || self.has_keyword.is_some() || self.not_keyword.is_some()
+            || self.received_after.is_some() || self.received_before.is_some()
     }
 }
 
@@ -101,8 +105,12 @@ impl Filter {
 pub struct Action {
     #[serde(rename = "type")]
     pub kind: String, // mark_read | mark_unread | flag | unflag | move | archive | add_mailbox | remove_mailbox | add_keyword | remove_keyword
-    pub mailbox: Option<String>, // target for move / add_mailbox / remove_mailbox
+    pub mailbox: Option<String>, // target for move / add_mailbox / remove_mailbox; a path like "Amazon/{who}" in steps
     pub keyword: Option<String>, // for add_keyword / remove_keyword
+    #[serde(default)]
+    pub create: bool,            // move / add_mailbox in steps: create missing folders in the path
+    pub to: Option<String>,      // forward: address(es) or a template like "{fwd}"
+    pub from: Option<String>,    // forward: one of your Fastmail sending identities
 }
 
 struct Jmap {
@@ -110,7 +118,24 @@ struct Jmap {
     account: String,
     token: String,
     max_set: usize,
-    mailboxes: Option<Vec<(String, String, Option<String>)>>, // id, name, role
+    mailboxes: Option<Vec<Mb>>,
+    identities: Option<Vec<(String, String)>>, // id, email
+    submit_ok: bool,                           // token has the email submission scope
+}
+
+#[derive(Clone)]
+struct Mb { id: String, name: String, role: Option<String>, parent: Option<String> }
+
+/// The config timezone, for date-only filters.
+static CFG_TZ: Mutex<Option<Tz>> = Mutex::new(None);
+
+/// "2026-12-13" (midnight in the config timezone) or a full RFC 3339 time.
+fn parse_when(s: &str) -> Result<DateTime<Utc>, String> {
+    if let Ok(t) = DateTime::parse_from_rfc3339(s.trim()) { return Ok(t.with_timezone(&Utc)); }
+    let d = chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|_| format!("bad date '{s}' (use 2026-12-13 or 2026-12-13T08:00:00-06:00)"))?;
+    let tz = CFG_TZ.lock().ok().and_then(|g| *g).unwrap_or(chrono_tz::America::Chicago);
+    use chrono::TimeZone;
+    tz.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().map(|t| t.with_timezone(&Utc)).ok_or(format!("bad date '{s}'"))
 }
 
 fn log(msg: &str) {
@@ -144,11 +169,14 @@ impl Jmap {
         }
         let api = s["apiUrl"].as_str().ok_or("no apiUrl")?.to_string();
         let max_set = s["capabilities"]["urn:ietf:params:jmap:core"]["maxObjectsInSet"].as_u64().unwrap_or(500) as usize;
-        Ok(Jmap { api, account, token, max_set, mailboxes: None })
+        let submit_ok = s["accounts"][&account]["accountCapabilities"].get(SUBMISSION).is_some();
+        Ok(Jmap { api, account, token, max_set, mailboxes: None, identities: None, submit_ok })
     }
 
-    fn call(&self, calls: Value) -> Result<Vec<Value>, String> {
-        let body = json!({ "using": USING, "methodCalls": calls });
+    fn call(&self, calls: Value) -> Result<Vec<Value>, String> { self.call_using(calls, &USING) }
+
+    fn call_using(&self, calls: Value, using: &[&str]) -> Result<Vec<Value>, String> {
+        let body = json!({ "using": using, "methodCalls": calls });
         let r: Value = ureq::post(&self.api)
             .set("Authorization", &format!("Bearer {}", self.token))
             .timeout(Duration::from_secs(120))
@@ -161,22 +189,132 @@ impl Jmap {
         Ok(resp)
     }
 
+    fn load_mailboxes(&mut self) -> Result<(), String> {
+        let r = self.call(json!([["Mailbox/get", {"accountId": self.account, "properties": ["name", "role", "parentId"]}, "m"]]))?;
+        let list = r[0][1]["list"].as_array().ok_or("Mailbox/get list")?;
+        self.mailboxes = Some(list.iter().map(|m| Mb {
+            id: m["id"].as_str().unwrap_or("").to_string(),
+            name: m["name"].as_str().unwrap_or("").to_string(),
+            role: m["role"].as_str().map(|s| s.to_string()),
+            parent: m["parentId"].as_str().map(|s| s.to_string()),
+        }).collect());
+        Ok(())
+    }
+
+    /// One mailbox by id, role or name (a name must be unique).
     fn mailbox_id(&mut self, key: &str) -> Result<String, String> {
-        if self.mailboxes.is_none() {
-            let r = self.call(json!([["Mailbox/get", {"accountId": self.account, "properties": ["name", "role"]}, "m"]]))?;
-            let list = r[0][1]["list"].as_array().ok_or("Mailbox/get list")?;
-            self.mailboxes = Some(list.iter().map(|m| (
-                m["id"].as_str().unwrap_or("").to_string(),
-                m["name"].as_str().unwrap_or("").to_string(),
-                m["role"].as_str().map(|s| s.to_string()),
-            )).collect());
-        }
+        if self.mailboxes.is_none() { self.load_mailboxes()?; }
         let mbs = self.mailboxes.as_ref().unwrap();
         let k = key.to_lowercase();
-        if let Some(m) = mbs.iter().find(|m| m.0 == key) { return Ok(m.0.clone()); }
-        if let Some(m) = mbs.iter().find(|m| m.2.as_deref() == Some(k.as_str())) { return Ok(m.0.clone()); }
-        if let Some(m) = mbs.iter().find(|m| m.1.to_lowercase() == k) { return Ok(m.0.clone()); }
-        Err(format!("mailbox '{key}' not found"))
+        if let Some(m) = mbs.iter().find(|m| m.id == key) { return Ok(m.id.clone()); }
+        if let Some(m) = mbs.iter().find(|m| m.role.as_deref() == Some(k.as_str())) { return Ok(m.id.clone()); }
+        let named: Vec<&Mb> = mbs.iter().filter(|m| m.name.to_lowercase() == k).collect();
+        match named.len() {
+            1 => Ok(named[0].id.clone()),
+            0 => Err(format!("mailbox '{key}' not found")),
+            n => Err(format!("mailbox name '{key}' matches {n} folders; use its id or a path like Parent/{key}")),
+        }
+    }
+
+    /// A path "A/B/C": A by id, role or name, then each child by name under the one before.
+    /// With create, missing parts are made (in a dry run they are only named, never made).
+    fn mailbox_path(&mut self, key: &str, create: bool, dry: bool) -> Result<String, String> {
+        let parts: Vec<&str> = key.split('/').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() { return Err("empty mailbox".into()); }
+        if parts.len() == 1 && !create { return self.mailbox_id(parts[0]); }
+        if self.mailboxes.is_none() { self.load_mailboxes()?; }
+        let mut parent: Option<String> = None;
+        for (i, part) in parts.iter().enumerate() {
+            let found = if i == 0 {
+                match self.mailbox_id(part) { Ok(id) => Some(id), Err(e) if e.contains("not found") => None, Err(e) => return Err(e) }
+            } else {
+                let p = parent.clone();
+                self.mailboxes.as_ref().unwrap().iter()
+                    .find(|m| m.parent == p && m.name.eq_ignore_ascii_case(part)).map(|m| m.id.clone())
+            };
+            parent = Some(match found {
+                Some(id) => id,
+                None if !create => return Err(format!("mailbox '{}' not found (add create = true to make it)", parts[..=i].join("/"))),
+                None if dry || parent.as_deref().map_or(false, |p| p.starts_with("new:")) => format!("new:{}", parts[..=i].join("/")),
+                None => {
+                    let r = self.call(json!([["Mailbox/set", {"accountId": self.account,
+                        "create": {"c": {"name": part, "parentId": parent}}}, "c"]]))?;
+                    let id = r[0][1]["created"]["c"]["id"].as_str()
+                        .ok_or_else(|| format!("could not create mailbox '{}': {}", parts[..=i].join("/"), r[0][1]["notCreated"]))?.to_string();
+                    log(&format!("created mailbox {}", parts[..=i].join("/")));
+                    self.mailboxes.as_mut().unwrap().push(Mb { id: id.clone(), name: part.to_string(), role: None, parent: parent.clone() });
+                    id
+                }
+            });
+        }
+        Ok(parent.unwrap())
+    }
+
+    /// Sends a copy of one email to `to` from one of the account's identities: a new message
+    /// "Fwd: subject" with a short note and the original body, saved to Sent.
+    fn forward(&mut self, email_id: &str, to: &str, from: &str) -> Result<(), String> {
+        if !self.submit_ok { return Err("forward: the Fastmail API token can't send mail (give it the Email submission permission)".into()); }
+        if self.identities.is_none() {
+            let r = self.call_using(json!([["Identity/get", {"accountId": self.account}, "i"]]), &[USING[0], USING[1], SUBMISSION])?;
+            self.identities = Some(r[0][1]["list"].as_array().cloned().unwrap_or_default().iter()
+                .map(|i| (i["id"].as_str().unwrap_or("").to_string(), i["email"].as_str().unwrap_or("").to_lowercase())).collect());
+        }
+        let f = from.to_lowercase();
+        let ids = self.identities.as_ref().unwrap();
+        let ident = ids.iter().find(|i| i.1 == f)
+            .or_else(|| f.split_once('@').and_then(|(_, d)| ids.iter().find(|i| i.1 == format!("*@{d}"))))
+            .ok_or_else(|| format!("forward: '{from}' is not one of your sending addresses ({})", ids.iter().map(|i| i.1.as_str()).collect::<Vec<_>>().join(", ")))?
+            .0.clone();
+        let drafts = self.mailbox_id("drafts")?;
+        let sent = self.mailbox_id("sent").ok();
+        let r = self.call(json!([["Email/get", {"accountId": self.account, "ids": [email_id],
+            "properties": ["subject", "from", "to", "receivedAt", "textBody", "htmlBody", "bodyValues"],
+            "fetchAllBodyValues": true, "maxBodyValueBytes": 1048576}, "g"]]))?;
+        let m = r[0][1]["list"][0].clone();
+        if m.is_null() { return Err(format!("forward: email {email_id} not found")); }
+        let part = |key: &str| -> Option<(String, String)> {
+            let p = m[key].as_array()?.iter().find(|p| p["type"].as_str().map_or(false, |t| t.starts_with("text/")))?.clone();
+            let v = &m["bodyValues"][p["partId"].as_str()?];
+            if v["isTruncated"].as_bool().unwrap_or(false) { return None; }
+            Some((p["type"].as_str()?.to_lowercase(), v["value"].as_str()?.to_string()))
+        };
+        let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let ofrom = m["from"][0]["email"].as_str().unwrap_or("?").to_string();
+        let oto = m["to"].as_array().map(|a| a.iter().filter_map(|x| x["email"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        let subj = m["subject"].as_str().unwrap_or("").to_string();
+        let date = m["receivedAt"].as_str().unwrap_or("").to_string();
+        let note = format!("---------- Forwarded message ----------\nFrom: {ofrom}\nDate: {date}\nSubject: {subj}\nTo: {oto}\n\n");
+        let text = part("textBody").filter(|p| p.0 == "text/plain").map(|p| p.1)
+            .or_else(|| part("htmlBody").map(|p| steps::html_to_text(&p.1))).unwrap_or_default();
+        let html = part("htmlBody").filter(|p| p.0 == "text/html").map(|p| p.1)
+            .unwrap_or_else(|| format!("<pre>{}</pre>", esc(&text)));
+        let html = format!("<div style=\"font-family:sans-serif;font-size:13px;color:#555\">{}</div><hr>{html}", esc(&note).replace('\n', "<br>"));
+        let mut mbx = serde_json::Map::new(); mbx.insert(drafts.clone(), Value::Bool(true));
+        let create = json!({"accountId": self.account, "create": {"d": {
+            "mailboxIds": mbx, "keywords": {"$draft": true, "$seen": true},
+            "from": [{"email": from}], "to": [{"email": to}],
+            "subject": format!("Fwd: {subj}"),
+            "bodyStructure": {"type": "multipart/alternative", "subParts": [
+                {"partId": "t", "type": "text/plain"}, {"partId": "h", "type": "text/html"}]},
+            "bodyValues": {"t": {"value": format!("{note}{text}")}, "h": {"value": html}}
+        }}});
+        let mut on_ok = serde_json::Map::new();
+        let mut upd = serde_json::Map::new();
+        upd.insert("keywords/$draft".into(), Value::Null);
+        upd.insert(format!("mailboxIds/{drafts}"), Value::Null);
+        if let Some(s) = &sent { upd.insert(format!("mailboxIds/{s}"), Value::Bool(true)); }
+        on_ok.insert("#s".into(), Value::Object(upd));
+        let sub = json!({"accountId": self.account,
+            "create": {"s": {"identityId": ident, "emailId": "#d", "envelope": {"mailFrom": {"email": from}, "rcptTo": [{"email": to}]}}},
+            "onSuccessUpdateEmail": on_ok});
+        let r = self.call_using(json!([["Email/set", create, "e"], ["EmailSubmission/set", sub, "s"]]), &[USING[0], USING[1], SUBMISSION])?;
+        if r[0][1]["created"]["d"].is_null() { return Err(format!("forward: draft not created: {}", r[0][1]["notCreated"])); }
+        if r[1][1]["created"]["s"].is_null() {
+            let did = r[0][1]["created"]["d"]["id"].as_str().unwrap_or("").to_string();
+            let _ = self.call(json!([["Email/set", {"accountId": self.account, "destroy": [did]}, "x"]]));
+            return Err(format!("forward to {to}: not sent: {}", r[1][1]["notCreated"]));
+        }
+        Ok(())
     }
 
     /// Returns (matching ids oldest first).
@@ -198,6 +336,8 @@ impl Jmap {
         if let Some(v) = &f.body_contains { conds.push(json!({"body": v})); }
         if let Some(v) = &f.has_keyword { conds.push(json!({"hasKeyword": v.to_lowercase()})); }
         if let Some(v) = &f.not_keyword { conds.push(json!({"notKeyword": v.to_lowercase()})); }
+        if let Some(v) = &f.received_after { conds.push(json!({"after": fmt(parse_when(v)?)})); }
+        if let Some(v) = &f.received_before { conds.push(json!({"before": fmt(parse_when(v)?)})); }
         let filter = json!({"operator": "AND", "conditions": conds});
         let mut ids: Vec<String> = vec![];
         let page = 500usize;
@@ -250,8 +390,9 @@ trait Backend {
     fn apply(&mut self, f: &Filter, action: &Action, ids: &[String], chunk: usize) -> Result<usize, String>;
     /// For steps: read emails with their text, resolve mailbox names, write per-email changes.
     fn fetch(&mut self, _ids: &[String]) -> Result<Vec<Msg>, String> { Err(NEEDS_JMAP.into()) }
-    fn mailbox(&mut self, _key: &str) -> Result<String, String> { Err(NEEDS_JMAP.into()) }
+    fn mailbox(&mut self, _key: &str, _create: bool, _dry: bool) -> Result<String, String> { Err(NEEDS_JMAP.into()) }
     fn set_each(&mut self, _pairs: &[(String, Value)], _chunk: usize) -> Result<usize, String> { Err(NEEDS_JMAP.into()) }
+    fn forward(&mut self, _id: &str, _to: &str, _from: &str) -> Result<(), String> { Err(NEEDS_JMAP.into()) }
 }
 const NEEDS_JMAP: &str = "steps and the newer filters/actions need the Fastmail (JMAP) provider";
 
@@ -288,6 +429,7 @@ impl Backend for Jmap {
                 let mut vars: steps::Vars = HashMap::new();
                 let mut put = |k: &str, v: String| { if !v.is_empty() { vars.insert(k.to_string(), vec![v]); } };
                 put("subject", subject.clone());
+                put("received", m["receivedAt"].as_str().unwrap_or("").to_string());
                 put("from", from.clone());
                 put("from_name", m["from"][0]["name"].as_str().unwrap_or("").to_string());
                 put("to", addrs("to").into_iter().chain(addrs("cc")).collect::<Vec<_>>().join(", "));
@@ -299,7 +441,8 @@ impl Backend for Jmap {
         }
         Ok(out)
     }
-    fn mailbox(&mut self, key: &str) -> Result<String, String> { self.mailbox_id(key) }
+    fn mailbox(&mut self, key: &str, create: bool, dry: bool) -> Result<String, String> { self.mailbox_path(key, create, dry) }
+    fn forward(&mut self, id: &str, to: &str, from: &str) -> Result<(), String> { Jmap::forward(self, id, to, from) }
     fn set_each(&mut self, pairs: &[(String, Value)], chunk: usize) -> Result<usize, String> { Jmap::set_each(self, pairs, chunk) }
     fn apply(&mut self, f: &Filter, action: &Action, ids: &[String], chunk: usize) -> Result<usize, String> {
         let kw = |k: &Option<String>| k.as_deref().map(|s| s.to_lowercase()).ok_or_else(|| format!("{} needs keyword", action.kind));
@@ -335,28 +478,39 @@ impl Backend for Jmap {
 }
 
 fn run_rule(j: &mut dyn Backend, rule: &Rule, chunk: usize, force_dry: bool, want_samples: bool, stores: &mut Stores) -> Result<Outcome, String> {
-    let mut ids = j.query(&rule.filter, rule.limit)?;
     let seen = rule.seen_store();
-    if rule.once { ids.retain(|id| !stores.has(&seen, id)); }
+    // with once, the limit counts only emails not handled yet, so a long backlog moves forward run by run
+    let mut ids = j.query(&rule.filter, if rule.once { None } else { rule.limit })?;
+    if rule.once { ids.retain(|id| !stores.has(&seen, id)); if let Some(l) = rule.limit { ids.truncate(l); } }
     let matched = ids.len();
     let dry = rule.dry_run || force_dry;
     if matched == 0 { return Ok(Outcome { matched, changed: 0, samples: vec![] }); }
-    let (changed, samples) = if rule.steps.is_empty() {
-        if dry {
+    if rule.steps.is_empty() {
+        let (changed, samples) = if dry {
             (0, if want_samples { j.samples(&ids, 5) } else { vec![] })
         } else {
             let mut changed = 0;
             for a in rule.all_actions() { changed = changed.max(j.apply(&rule.filter, &a, &ids, chunk)?); }
             (changed, vec![])
+        };
+        if !dry {
+            if rule.once { for id in &ids { stores.put(&seen, id, "", 400 * 86400); } }
+            stores.commit()?;
         }
-    } else {
-        let msgs = j.fetch(&ids)?;
+        return Ok(Outcome { matched, changed, samples });
+    }
+    // steps: read and handle 20 emails at a time, saving progress after each batch
+    let mut changed = 0;
+    let mut samples = vec![];
+    let mut failed: Vec<String> = vec![];
+    for batch in ids.chunks(20) {
+        let msgs = j.fetch(batch)?;
         let mut pairs: Vec<(String, Value)> = vec![];
-        let mut samples = vec![];
+        let mut sends: Vec<(String, String, String, String)> = vec![]; // id, to, from, what
         for m in msgs {
             let mut vars = m.vars;
             let (edit, touched) = {
-                let mut mb = |k: &str| j.mailbox(k);
+                let mut mb = |k: &str, create: bool| j.mailbox(k, create, dry);
                 steps::run(&rule.steps, &mut vars, stores, &mut mb).map_err(|e| format!("{} ({}): {e}", m.subject, m.date))?
             };
             if want_samples && samples.len() < 10 {
@@ -365,14 +519,28 @@ fn run_rule(j: &mut dyn Backend, rule: &Rule, chunk: usize, force_dry: bool, wan
                     if edit.labels.is_empty() { "no action".to_string() } else { edit.labels.join(", ") }));
             }
             if !edit.is_empty() { pairs.push((m.id.clone(), edit.patch())); }
+            for (to, from) in &edit.forwards { sends.push((m.id.clone(), to.clone(), from.clone(), format!("{} ({})", m.subject, m.date))); }
         }
-        let changed = if dry || pairs.is_empty() { 0 } else { j.set_each(&pairs, chunk)? };
-        (changed, samples)
-    };
-    if !dry {
-        if rule.once { for id in &ids { stores.put(&seen, id, "", 400 * 86400); } }
+        if dry { continue; }
+        if !pairs.is_empty() { changed += j.set_each(&pairs, chunk)?; }
+        // forwards: an email that failed to send is not marked handled, so it is tried again next run
+        let mut bad: Vec<String> = vec![];
+        for (id, to, from, what) in &sends {
+            let key = format!("{id}>{}", to.to_lowercase());
+            if bad.contains(id) || stores.has(&seen, &key) { continue; }
+            match j.forward(id, to, from) {
+                Ok(()) => {
+                    log(&format!("forwarded rule={} to={to} email=\"{what}\"", rule.name));
+                    stores.put(&seen, &key, "", 400 * 86400); stores.commit()?; // never sent twice, even if a later step fails
+                    if !pairs.iter().any(|p| &p.0 == id) { changed += 1; }
+                }
+                Err(e) => { log(&format!("forward failed rule={} to={to} email=\"{what}\": {e}", rule.name)); bad.push(id.clone()); failed.push(e); }
+            }
+        }
+        if rule.once { for id in batch.iter().filter(|id| !bad.contains(id)) { stores.put(&seen, id, "", 400 * 86400); } }
         stores.commit()?;
     }
+    if let Some(e) = failed.first() { return Err(format!("{} forward(s) failed, will retry next run; first: {e}", failed.len())); }
     Ok(Outcome { matched, changed, samples })
 }
 
@@ -433,11 +601,12 @@ fn execute(cfg: &Config, path: &str, only: Option<&str>, force_dry: bool) -> Vec
     out
 }
 
-const KINDS: [&str; 10] = steps::STEP_KINDS;
+const KINDS: [&str; 10] = steps::RULE_KINDS;
 
 fn parse(text: &str) -> Result<(Config, Tz), String> {
     let cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
     let tz: Tz = cfg.timezone.parse().map_err(|_| format!("bad timezone {}", cfg.timezone))?;
+    if let Ok(mut g) = CFG_TZ.lock() { *g = Some(tz); }
     let mut seen = std::collections::HashSet::new();
     for r in &cfg.rules {
         if !seen.insert(r.name.clone()) { return Err(format!("duplicate rule name '{}'", r.name)); }
@@ -449,10 +618,18 @@ fn parse(text: &str) -> Result<(Config, Tz), String> {
         } else {
             if !acts.is_empty() { return Err(format!("rule {}: with steps, put actions inside a step", r.name)); }
             steps::validate(&r.steps, &r.name)?;
+            if steps::has_forward(&r.steps) && !r.once {
+                return Err(format!("rule {}: a rule that forwards needs once = true, so no email is sent twice", r.name));
+            }
         }
         for d in [&r.filter.older_than, &r.filter.newer_than].into_iter().flatten() {
             parse_dur(d).map_err(|e| format!("rule {}: {e}", r.name))?;
         }
+        for d in [&r.filter.received_after, &r.filter.received_before].into_iter().flatten() {
+            parse_when(d).map_err(|e| format!("rule {}: {e}", r.name))?;
+        }
+        for a in &acts { if a.create || a.to.is_some() || a.from.is_some() {
+            return Err(format!("rule {}: create, to and from only work inside steps", r.name)); } }
     }
     Ok((cfg, tz))
 }

@@ -62,12 +62,30 @@ pub struct SetVar { pub var: String, pub value: String }
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
+pub struct Case {
+    pub matches: String,           // regex tested against each value
+    pub value: String,             // what that value becomes ("" drops it)
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct MapVar {
+    pub var: String,               // source variable
+    pub to: String,                // result variable (may be the same)
+    #[serde(default)]
+    pub cases: Vec<Case>,          // first matching case wins, per value
+    pub default: Option<String>,   // for values no case matches, and when var has no value; unset = keep the value
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub when: Option<OneOrMany<Cond>>,
     pub extract: Option<Extract>,
     pub remember: Option<Remember>,
     pub lookup: Option<Lookup>,
     pub set: Option<SetVar>,
+    pub map: Option<MapVar>,
     pub action: Option<Action>,
     #[serde(default)]
     pub actions: Vec<Action>,
@@ -75,7 +93,10 @@ pub struct Step {
     pub stop: bool,
 }
 
-pub const STEP_KINDS: [&str; 10] = ["mark_read", "mark_unread", "flag", "unflag", "move", "archive",
+pub const STEP_KINDS: [&str; 11] = ["mark_read", "mark_unread", "flag", "unflag", "move", "archive",
+    "add_mailbox", "remove_mailbox", "add_keyword", "remove_keyword", "forward"];
+/// Actions a rule can apply in bulk without steps (no per-email templates, no forwarding).
+pub const RULE_KINDS: [&str; 10] = ["mark_read", "mark_unread", "flag", "unflag", "move", "archive",
     "add_mailbox", "remove_mailbox", "add_keyword", "remove_keyword"];
 
 pub type Vars = HashMap<String, Vec<String>>;
@@ -100,7 +121,13 @@ fn valid_keyword(k: &str) -> bool {
 pub fn validate_action(a: &Action, kinds: &[&str], ctx: &str) -> Result<(), String> {
     if !kinds.contains(&a.kind.as_str()) { return Err(format!("{ctx}: unknown action type '{}' (use {})", a.kind, kinds.join("|"))); }
     match a.kind.as_str() {
+        _ if a.create && !matches!(a.kind.as_str(), "move" | "add_mailbox") => Err(format!("{ctx}: create only works with move or add_mailbox")),
         "move" | "add_mailbox" | "remove_mailbox" if a.mailbox.is_none() => Err(format!("{ctx}: {} needs mailbox", a.kind)),
+        "forward" => {
+            if a.to.as_deref().map_or(true, |t| t.trim().is_empty()) { return Err(format!("{ctx}: forward needs to (an address or a variable like \"{{fwd}}\")")); }
+            if a.from.as_deref().map_or(true, |t| t.trim().is_empty()) { return Err(format!("{ctx}: forward needs from (one of your Fastmail sending addresses)")); }
+            Ok(())
+        }
         "add_keyword" | "remove_keyword" => match &a.keyword {
             Some(k) if valid_keyword(k) => Ok(()),
             _ => Err(format!("{ctx}: {} needs keyword (letters, digits, $ _ - .)", a.kind)),
@@ -110,13 +137,17 @@ pub fn validate_action(a: &Action, kinds: &[&str], ctx: &str) -> Result<(), Stri
 }
 
 /// Checks a rule's steps when the file is validated or saved, so mistakes never reach a run.
+pub fn has_forward(steps: &[Step]) -> bool {
+    steps.iter().any(|s| s.action.iter().chain(s.actions.iter()).any(|a| a.kind == "forward"))
+}
+
 pub fn validate(steps: &[Step], rule: &str) -> Result<(), String> {
     for (i, s) in steps.iter().enumerate() {
         let ctx = format!("rule {rule}: step {}", i + 1);
-        let ops = [s.extract.is_some(), s.remember.is_some(), s.lookup.is_some(), s.set.is_some(),
+        let ops = [s.extract.is_some(), s.remember.is_some(), s.lookup.is_some(), s.set.is_some(), s.map.is_some(),
             s.action.is_some() || !s.actions.is_empty()].iter().filter(|b| **b).count();
-        if ops > 1 { return Err(format!("{ctx}: a step does one thing (extract, remember, lookup, set or action/actions)")); }
-        if ops == 0 && !s.stop { return Err(format!("{ctx}: empty step (add extract, remember, lookup, set, action(s) or stop = true)")); }
+        if ops > 1 { return Err(format!("{ctx}: a step does one thing (extract, remember, lookup, set, map or action/actions)")); }
+        if ops == 0 && !s.stop { return Err(format!("{ctx}: empty step (add extract, remember, lookup, set, map, action(s) or stop = true)")); }
         if s.action.is_some() && !s.actions.is_empty() { return Err(format!("{ctx}: use action or actions, not both")); }
         for c in s.when.as_ref().map(|w| w.to_vec()).unwrap_or_default() {
             if c.var.is_empty() { return Err(format!("{ctx}: when needs var")); }
@@ -142,6 +173,10 @@ pub fn validate(steps: &[Step], rule: &str) -> Result<(), String> {
             if l.var.is_empty() { return Err(format!("{ctx}: lookup needs var")); }
         }
         if let Some(v) = &s.set { if v.var.is_empty() { return Err(format!("{ctx}: set needs var")); } }
+        if let Some(m) = &s.map {
+            if m.var.is_empty() || m.to.is_empty() { return Err(format!("{ctx}: map needs var and to")); }
+            for c in &m.cases { re(&c.matches, &ctx)?; }
+        }
         for a in s.action.iter().chain(s.actions.iter()) { validate_action(a, &STEP_KINDS, &ctx)?; }
     }
     Ok(())
@@ -164,6 +199,22 @@ fn render_all(t: &str, vars: &Vars) -> Vec<String> {
     render(t, vars).into_iter().collect()
 }
 
+/// Every value a template gives: one result per value of its first multi-valued variable, the rest
+/// filled with first values. "Shop/{who}" with who = [Ann, Sam] gives both paths.
+pub fn render_each(t: &str, vars: &Vars) -> Vec<String> {
+    let names = tpl_vars(t);
+    if names.is_empty() { return vec![t.to_string()]; }
+    let multi = names.iter().find(|n| vars.get(*n).map_or(false, |v| v.len() > 1)).cloned();
+    let Some(m) = multi else { return render(t, vars).into_iter().collect() };
+    let mut out = vec![];
+    for val in vars.get(&m).cloned().unwrap_or_default() {
+        let mut v2 = vars.clone();
+        v2.insert(m.clone(), vec![val]);
+        if let Some(r) = render(t, &v2) { if !out.contains(&r) { out.push(r); } }
+    }
+    out
+}
+
 fn cond_ok(c: &Cond, vars: &Vars) -> Result<bool, String> {
     let vals = vars.get(&c.var).cloned().unwrap_or_default();
     if let Some(e) = c.exists { if e == vals.is_empty() { return Ok(false); } }
@@ -180,8 +231,12 @@ pub struct Edit {
     add: Vec<String>,
     remove: Vec<String>,
     keywords: Vec<(String, bool)>,
+    pub forwards: Vec<(String, String)>, // (to, from), sent after the patch
     pub labels: Vec<String>,        // human-readable list for logs and dry runs
 }
+
+/// Resolves a mailbox name, id, role or path ("Shop/Ann", "P0abc/Ann"); `create` makes missing path parts.
+pub type MbFn<'a> = dyn FnMut(&str, bool) -> Result<String, String> + 'a;
 
 impl Edit {
     pub fn is_empty(&self) -> bool { self.replace.is_none() && self.add.is_empty() && self.remove.is_empty() && self.keywords.is_empty() }
@@ -199,7 +254,7 @@ impl Edit {
         Value::Object(p)
     }
     fn kw(&mut self, k: &str, on: bool) { let k = k.to_lowercase(); self.keywords.retain(|x| x.0 != k); self.keywords.push((k, on)); }
-    fn act(&mut self, a: &Action, mb: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<(), String> {
+    fn act(&mut self, a: &Action, vars: &Vars, mb: &mut MbFn) -> Result<(), String> {
         match a.kind.as_str() {
             "mark_read" => self.kw("$seen", true),
             "mark_unread" => self.kw("$seen", false),
@@ -208,22 +263,45 @@ impl Edit {
             "add_keyword" => self.kw(a.keyword.as_deref().unwrap_or(""), true),
             "remove_keyword" => self.kw(a.keyword.as_deref().unwrap_or(""), false),
             "move" | "archive" => {
-                let id = mb(if a.kind == "archive" { "archive" } else { a.mailbox.as_deref().unwrap_or("") })?;
+                let target = if a.kind == "archive" { "archive".to_string() } else {
+                    match render(a.mailbox.as_deref().unwrap_or(""), vars) { Some(t) => t, None => return Ok(()) } };
+                let id = mb(&target, a.create)?;
                 self.replace = Some(vec![id]); self.add.clear(); self.remove.clear();
+                self.labels.push(if a.kind == "archive" { "archive".into() } else { format!("move {target}") });
             }
-            "add_mailbox" => { let id = mb(a.mailbox.as_deref().unwrap_or(""))?; self.remove.retain(|x| x != &id); if !self.add.contains(&id) { self.add.push(id); } }
-            "remove_mailbox" => { let id = mb(a.mailbox.as_deref().unwrap_or(""))?; self.add.retain(|x| x != &id); if !self.remove.contains(&id) { self.remove.push(id); } }
+            "add_mailbox" | "remove_mailbox" => {
+                for target in render_each(a.mailbox.as_deref().unwrap_or(""), vars) {
+                    let id = mb(&target, a.create)?;
+                    if a.kind == "add_mailbox" { self.remove.retain(|x| x != &id); if !self.add.contains(&id) { self.add.push(id); } }
+                    else { self.add.retain(|x| x != &id); if !self.remove.contains(&id) { self.remove.push(id); } }
+                    self.labels.push(format!("{} {target}", a.kind));
+                }
+            }
+            "forward" => {
+                let from = render(a.from.as_deref().unwrap_or(""), vars).unwrap_or_default();
+                for to in render_each(a.to.as_deref().unwrap_or(""), vars) {
+                    for addr in to.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                        if !addr.contains('@') { return Err(format!("forward: '{addr}' is not an email address")); }
+                        if from.is_empty() { return Err("forward: from is empty".into()); }
+                        if !self.forwards.iter().any(|f| f.0.eq_ignore_ascii_case(addr)) {
+                            self.forwards.push((addr.to_string(), from.clone()));
+                            self.labels.push(format!("forward to {addr}"));
+                        }
+                    }
+                }
+            }
             k => return Err(format!("unknown action '{k}'")),
         }
-        self.labels.push(match (&a.mailbox, &a.keyword) {
-            (Some(m), _) => format!("{} {m}", a.kind), (_, Some(k)) => format!("{} {k}", a.kind), _ => a.kind.clone() });
+        if matches!(a.kind.as_str(), "mark_read" | "mark_unread" | "flag" | "unflag" | "add_keyword" | "remove_keyword") {
+            self.labels.push(match &a.keyword { Some(k) => format!("{} {k}", a.kind), None => a.kind.clone() });
+        }
         Ok(())
     }
 }
 
 /// Runs the steps for one email. `vars` starts with the built-in variables.
 /// Returns the edit and the names of the variables the steps set (for the trace).
-pub fn run(steps: &[Step], vars: &mut Vars, stores: &mut Stores, mb: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<(Edit, Vec<String>), String> {
+pub fn run(steps: &[Step], vars: &mut Vars, stores: &mut Stores, mb: &mut MbFn) -> Result<(Edit, Vec<String>), String> {
     let mut edit = Edit::default();
     let mut touched: Vec<String> = vec![];
     for s in steps {
@@ -277,15 +355,30 @@ pub fn run(steps: &[Step], vars: &mut Vars, stores: &mut Stores, mb: &mut dyn Fn
             }
         }
         if let Some(l) = &s.lookup {
-            let hit = render_all(&l.key, vars).into_iter().find_map(|k| stores.get(&l.store, &k));
-            match hit { Some(v) => { vars.insert(l.var.clone(), vec![v]); } None => { vars.remove(&l.var); } }
+            // every key is tried; all distinct hits are kept (a refund for two orders can belong to two people)
+            let mut hits: Vec<String> = vec![];
+            for k in render_all(&l.key, vars) { if let Some(v) = stores.get(&l.store, &k) { if !hits.contains(&v) { hits.push(v); } } }
+            if hits.is_empty() { vars.remove(&l.var); } else { vars.insert(l.var.clone(), hits); }
             if !touched.contains(&l.var) { touched.push(l.var.clone()); }
         }
         if let Some(v) = &s.set {
             match render(&v.value, vars) { Some(x) if !x.is_empty() => { vars.insert(v.var.clone(), vec![x]); } _ => { vars.remove(&v.var); } }
             if !touched.contains(&v.var) { touched.push(v.var.clone()); }
         }
-        for a in s.action.iter().chain(s.actions.iter()) { edit.act(a, mb)?; }
+        if let Some(m) = &s.map {
+            let src = vars.get(&m.var).cloned().unwrap_or_default();
+            let mut out: Vec<String> = vec![];
+            let mut push = |v: String| { if !v.is_empty() && !out.contains(&v) { out.push(v); } };
+            if src.is_empty() { if let Some(d) = &m.default { push(d.clone()); } }
+            for v in src {
+                let mut hit = None;
+                for c in &m.cases { if re(&c.matches, "map")?.is_match(&v) { hit = Some(c.value.clone()); break; } }
+                push(hit.or_else(|| m.default.clone()).unwrap_or(v));
+            }
+            if out.is_empty() { vars.remove(&m.to); } else { vars.insert(m.to.clone(), out); }
+            if !touched.contains(&m.to) { touched.push(m.to.clone()); }
+        }
+        for a in s.action.iter().chain(s.actions.iter()) { edit.act(a, vars, mb)?; }
         if s.stop { edit.labels.push("stop".into()); break; }
     }
     Ok((edit, touched))
@@ -320,8 +413,8 @@ mod tests {
 
     #[test]
     fn html_strip() {
-        let t = html_to_text("<html><head><style>x{}</style></head><body><p>Travis - ROWLETT, TX</p><div>Order&nbsp;&#35;<br>114-0055848-9955428</div></body>");
-        assert_eq!(t, "Travis - ROWLETT, TX\nOrder #\n114-0055848-9955428");
+        let t = html_to_text("<html><head><style>x{}</style></head><body><p>Alex - SPRINGFIELD, IL</p><div>Order&nbsp;&#35;<br>100-0000001-0000001</div></body>");
+        assert_eq!(t, "Alex - SPRINGFIELD, IL\nOrder #\n100-0000001-0000001");
     }
 
     #[test]
@@ -339,15 +432,15 @@ extract = { var = "person", from = "body", regex = '(?m)^\s*([A-Za-z][A-Za-z.-]*
 when = [{ var = "order", exists = true }, { var = "person", exists = true }]
 remember = { store = "amazon-orders", key = "{order}", value = "{person}", keep = "120d" }
 "#);
-        let body = "Your package was delivered\nTravis - ROWLETT, TX\nOrder #\n114-0055848-9955428\n";
+        let body = "Your package was delivered\nAlex - SPRINGFIELD, IL\nOrder #\n100-0000001-0000001\n";
         let mut v: Vars = HashMap::new();
         v.insert("body".into(), vec![body.into()]);
         v.insert("text".into(), vec![format!("Delivered: blanket\n{body}")]);
-        let mut mb = |k: &str| -> Result<String, String> { Ok(format!("id-{k}")) };
+        let mut mb = |k: &str, _c: bool| -> Result<String, String> { Ok(format!("id-{k}")) };
         let (e, touched) = run(&learn, &mut v, &mut st, &mut mb).unwrap();
         assert!(e.is_empty());
         assert_eq!(touched, vec!["order", "person"]);
-        assert_eq!(st.get("amazon-orders", "114-0055848-9955428").as_deref(), Some("Travis"));
+        assert_eq!(st.get("amazon-orders", "100-0000001-0000001").as_deref(), Some("Alex"));
 
         let route = steps(r#"
 [[step]]
@@ -355,30 +448,30 @@ extract = { var = "order", regex = '(\d{3}-\d{7}-\d{7})', all = true }
 [[step]]
 lookup = { store = "amazon-orders", key = "{order}", var = "person" }
 [[step]]
-when = { var = "person", matches = '^(Travis|Morgan)' }
+when = { var = "person", matches = '^(Alex|Jo)' }
 actions = [{ type = "add_mailbox", mailbox = "Amazon" }, { type = "add_mailbox", mailbox = "inbox" }, { type = "flag" }]
 stop = true
 [[step]]
 action = { type = "mark_read" }
 "#);
         let mut v: Vars = HashMap::new();
-        v.insert("text".into(), vec!["Refund on order 114-0055848-9955428\nHello Sue".into()]);
+        v.insert("text".into(), vec!["Refund on order 100-0000001-0000001\nHello Pat".into()]);
         let (e, _) = run(&route, &mut v, &mut st, &mut mb).unwrap();
         assert_eq!(e.labels, vec!["add_mailbox Amazon", "add_mailbox inbox", "flag", "stop"]);
         assert_eq!(e.patch(), serde_json::json!({"mailboxIds/id-Amazon": true, "mailboxIds/id-inbox": true, "keywords/$flagged": true}));
 
         // unknown order: falls through to the last step
         let mut v: Vars = HashMap::new();
-        v.insert("text".into(), vec!["Refund on order 111-0000000-0000000".into()]);
+        v.insert("text".into(), vec!["Refund on order 100-9999999-9999999".into()]);
         let (e, _) = run(&route, &mut v, &mut st, &mut mb).unwrap();
         assert_eq!(e.labels, vec!["mark_read"]);
 
         // persisted only after commit
         let mut fresh = Stores::new(cfg.to_str().unwrap());
-        assert!(fresh.get("amazon-orders", "114-0055848-9955428").is_none());
+        assert!(fresh.get("amazon-orders", "100-0000001-0000001").is_none());
         st.commit().unwrap();
         let mut fresh = Stores::new(cfg.to_str().unwrap());
-        assert_eq!(fresh.get("amazon-orders", "114-0055848-9955428").as_deref(), Some("Travis"));
+        assert_eq!(fresh.get("amazon-orders", "100-0000001-0000001").as_deref(), Some("Alex"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -390,14 +483,14 @@ extract = { from = "body", all = true, regex = '(?m)^\s*(?P<person>[A-Za-z][A-Za
 [[step]]
 remember = { store = "o", key = "{order}", value = "{person}" }
 "#);
-        let body = "Arriving\n\n\n\nTravis - ROWLETT, TX\n\nOrder #\n114-5531034-5465034\n\nGrand Total\n\nLandon - PORTER, TX\n\nOrder #\n112-7892230-2365030\n";
+        let body = "Arriving\n\n\n\nAlex - SPRINGFIELD, IL\n\nOrder #\n100-0000002-0000002\n\nGrand Total\n\nSam - SHELBYVILLE, IL\n\nOrder #\n100-0000003-0000003\n";
         let mut v: Vars = HashMap::new();
         v.insert("body".into(), vec![body.into()]);
         let mut st = Stores::new("/nonexistent/rules.toml");
-        let mut mb = |k: &str| -> Result<String, String> { Ok(k.to_string()) };
+        let mut mb = |k: &str, _c: bool| -> Result<String, String> { Ok(k.to_string()) };
         run(&s, &mut v, &mut st, &mut mb).unwrap();
-        assert_eq!(st.get("o", "114-5531034-5465034").as_deref(), Some("Travis"));
-        assert_eq!(st.get("o", "112-7892230-2365030").as_deref(), Some("Landon"));
+        assert_eq!(st.get("o", "100-0000002-0000002").as_deref(), Some("Alex"));
+        assert_eq!(st.get("o", "100-0000003-0000003").as_deref(), Some("Sam"));
     }
 
     #[test]
@@ -407,7 +500,7 @@ remember = { store = "o", key = "{order}", value = "{person}" }
 actions = [{ type = "archive" }, { type = "add_mailbox", mailbox = "Amazon" }, { type = "add_keyword", keyword = "$Routed" }]
 "#);
         let mut st = Stores::new("/nonexistent/rules.toml");
-        let mut mb = |k: &str| -> Result<String, String> { Ok(format!("id-{k}")) };
+        let mut mb = |k: &str, _c: bool| -> Result<String, String> { Ok(format!("id-{k}")) };
         let (e, _) = run(&s, &mut HashMap::new(), &mut st, &mut mb).unwrap();
         assert_eq!(e.patch(), serde_json::json!({"mailboxIds": {"id-archive": true, "id-Amazon": true}, "keywords/$routed": true}));
     }
@@ -420,5 +513,67 @@ actions = [{ type = "archive" }, { type = "add_mailbox", mailbox = "Amazon" }, {
         assert!(bad("[[step]]\naction = { type = \"add_mailbox\" }").contains("needs mailbox"));
         assert!(bad("[[step]]\nlookup = { store = \"a b\", key = \"{x}\", var = \"y\" }").contains("store name"));
         assert!(bad("[[step]]\nset = { var = \"a\", value = \"b\" }\naction = { type = \"flag\" }").contains("one thing"));
+    }
+
+    #[test]
+    fn map_cases_and_default() {
+        let s = steps(r#"
+[[step]]
+map = { var = "person", to = "who", default = "Pat", cases = [
+  { matches = '^Alex\b', value = "Alex" },
+  { matches = '^(Sam|Samantha)\b', value = "Sam" },
+  { matches = '^Skip', value = "" } ] }
+"#);
+        let mut st = Stores::new("/nonexistent/rules.toml");
+        let mut mb = |k: &str, _c: bool| -> Result<String, String> { Ok(k.to_string()) };
+        let mut v: Vars = HashMap::new();
+        v.insert("person".into(), vec!["Alex Smith".into(), "Samantha Q".into(), "Alex".into(), "Chris".into(), "Skipper".into()]);
+        run(&s, &mut v, &mut st, &mut mb).unwrap();
+        assert_eq!(v["who"], vec!["Alex", "Sam", "Pat"]);
+        let mut v: Vars = HashMap::new();
+        run(&s, &mut v, &mut st, &mut mb).unwrap();
+        assert_eq!(v["who"], vec!["Pat"]);
+    }
+
+    #[test]
+    fn folders_per_value_and_forward() {
+        let s = steps(r#"
+[[step]]
+action = { type = "add_mailbox", mailbox = "Shop/{who}", create = true }
+[[step]]
+action = { type = "forward", to = "{fwd}", from = "me@example.com" }
+"#);
+        let mut st = Stores::new("/nonexistent/rules.toml");
+        let asked = std::cell::RefCell::new(vec![]);
+        let mut mb = |k: &str, c: bool| -> Result<String, String> { asked.borrow_mut().push((k.to_string(), c)); Ok(format!("id-{k}")) };
+        let mut v: Vars = HashMap::new();
+        v.insert("who".into(), vec!["Alex".into(), "Sam".into()]);
+        v.insert("fwd".into(), vec!["a@example.com".into(), "b@example.com, a@example.com".into()]);
+        let (e, _) = run(&s, &mut v, &mut st, &mut mb).unwrap();
+        assert_eq!(*asked.borrow(), vec![("Shop/Alex".to_string(), true), ("Shop/Sam".to_string(), true)]);
+        assert_eq!(e.forwards, vec![("a@example.com".to_string(), "me@example.com".to_string()), ("b@example.com".to_string(), "me@example.com".to_string())]);
+        assert!(e.labels.contains(&"forward to b@example.com".to_string()));
+        // nothing to forward to: no forward
+        let mut v: Vars = HashMap::new();
+        v.insert("who".into(), vec!["Alex".into()]);
+        let (e, _) = run(&s, &mut v, &mut st, &mut mb).unwrap();
+        assert!(e.forwards.is_empty());
+    }
+
+    #[test]
+    fn lookup_collects_every_hit() {
+        let s = steps(r#"
+[[step]]
+lookup = { store = "o", key = "{order}", var = "person" }
+"#);
+        let mut st = Stores::new("/nonexistent/rules.toml");
+        st.put("o", "1", "Alex", 3600);
+        st.put("o", "2", "Sam", 3600);
+        st.put("o", "3", "Alex", 3600);
+        let mut mb = |k: &str, _c: bool| -> Result<String, String> { Ok(k.to_string()) };
+        let mut v: Vars = HashMap::new();
+        v.insert("order".into(), vec!["1".into(), "2".into(), "3".into(), "4".into()]);
+        run(&s, &mut v, &mut st, &mut mb).unwrap();
+        assert_eq!(v["person"], vec!["Alex", "Sam"]);
     }
 }
