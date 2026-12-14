@@ -1,0 +1,37 @@
+# mailbot rules. Hot-reloaded within ~10 s (or edit in the web UI). Start with dry_run = true.
+timezone   = "America/Chicago"   # IANA time zone for schedules
+chunk_size = 500                 # batch size for changes
+
+[[rule]]
+name     = "inbox-unread-older-than-7d-mark-read"
+schedule = "0 4 * * *"           # 5-field cron (min hour day month weekday), daily 04:00
+dry_run  = false                 # true = log what would change, touch nothing
+# enabled = false                # disable without deleting
+# limit   = 5000                 # max messages touched per run
+
+[rule.filter]                    # all optional; all must match (AND)
+mailbox  = "Inbox"               # name, role (inbox, archive, trash...) or provider mailbox id
+unread   = true                  # true = unread only, false = read only
+older_than = "7d"                # m / h / d / w
+# newer_than = "30d"
+# flagged  = false
+# from     = "newsletter@example.com"
+# to       = "me+shopping@example.com"
+# subject_contains = "receipt"
+
+[rule.action]
+type = "mark_read"               # mark_read | mark_unread | flag | unflag | move | archive
+# mailbox = "Receipts"           # target when type = "move"
+
+# --- example: archive read newsletters after 30 days (disabled) ---
+# [[rule]]
+# name = "archive-old-read-newsletters"
+# schedule = "30 4 * * *"
+# dry_run = true
+# [rule.filter]
+# mailbox = "Inbox"
+# unread = false
+# older_than = "30d"
+# from = "newsletter"
+# [rule.action]
+# type = "archive"

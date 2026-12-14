@@ -1,0 +1,30 @@
+# Copy-paste template. Put FASTMAIL_API_TOKEN (or the IMAP_* vars) in .env next to this file.
+services:
+  mailbot:
+    build: .                          # or: build: https://github.com/IamanGuava/mailbot.git
+    image: mailbot:latest
+    container_name: mailbot
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"   # must be able to write ./config
+    read_only: true
+    env_file: .env                    # keep it private: chmod 600 .env
+    environment:
+      - TZ=UTC                        # log timestamps; rule schedules use `timezone` in rules.toml
+    ports:
+      - "127.0.0.1:8946:8946"         # web UI, no built-in auth: keep on localhost / LAN / behind an auth proxy
+    volumes:
+      - ./config:/config              # contains rules.toml (the UI saves here and keeps rules.toml.bak)
+    tmpfs:
+      - /run/mailbot:mode=1777,size=64k
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "/mailbot", "--health"]   # heartbeat file written every 10 s
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "2"

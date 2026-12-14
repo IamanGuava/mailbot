@@ -1,0 +1,4 @@
+# Used on the NAS: wraps a prebuilt static musl binary (bin/mailbot) so nothing is compiled there.
+FROM scratch
+COPY bin/mailbot /mailbot
+ENTRYPOINT ["/mailbot"]
